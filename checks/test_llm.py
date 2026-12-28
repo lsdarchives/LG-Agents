@@ -45,9 +45,9 @@ def test_other_errors_not_recovered():
 
 
 class MalformedToolCall(Exception):
-    """The error that ended live run check-phase04-80526a: a real tool, unparsable arguments."""
+    """A real tool with arguments that are not JSON."""
 
-    def __init__(self, failed_generation='{"name": "run_tests", "arguments": {""}"}'):
+    def __init__(self, failed_generation='{"name": "run_tests", "arguments": {"target": tests"}'):
         self.body = {"error": {"code": "tool_use_failed", "failed_generation": failed_generation}}
         super().__init__(f"Error code: 400 - {self.body}")
 
@@ -73,6 +73,23 @@ def waits(monkeypatch):
     recorded = []
     monkeypatch.setattr(llm.time, "sleep", recorded.append)
     return recorded
+
+
+def test_empty_arguments_are_repaired_without_asking_again(waits):
+    """The exact text that ended live runs check-phase04-80526a and check-phase04-63a0c1."""
+    model = FakeModel(MalformedToolCall('{"name": "run_tests", "arguments": {""}"}'))
+    reply = invoke_messages(model, [HumanMessage("build it")], "fast", {"run_tests"})
+    assert [(call["name"], call["args"]) for call in reply.tool_calls] == [("run_tests", {})]
+    assert reply.tool_calls[0]["id"]
+    assert len(model.requests) == 1
+
+
+@pytest.mark.parametrize("raw", [
+    '{"name": "create_file", "arguments": {"path": "a.py", "content": "x}',  # content would be lost
+    '{"name": "json", "arguments": {""}"}',  # not a real tool
+])
+def test_only_truly_empty_arguments_are_repaired(raw):
+    assert llm._repair_empty_arguments(MalformedToolCall(raw), {"create_file", "run_tests"}) is None
 
 
 def test_malformed_real_tool_call_is_asked_again(waits):

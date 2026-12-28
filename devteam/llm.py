@@ -3,6 +3,7 @@
 import json
 import re
 import time
+import uuid
 from functools import cache
 from typing import Literal
 
@@ -103,6 +104,22 @@ def _recover_phantom_tool_call(exc: Exception, tool_names: set[str]) -> AIMessag
     return AIMessage(content=content)
 
 
+def _repair_empty_arguments(exc: Exception, tool_names: set[str]) -> AIMessage | None:
+    """GPT-OSS often can't write "no arguments": for run_tests it sends {""} instead of {}, every time
+    it is asked. If a rejected call names a real tool and its arguments hold nothing but brackets
+    and quotes, the intent is clear: return it as a proper call with {}."""
+    error = _tool_use_error(exc)
+    if error is None:
+        return None
+    pattern = r'\s*\{\s*"name"\s*:\s*"([^"]+)"\s*,\s*"arguments"\s*:[\s{}"]*'
+    match = re.fullmatch(pattern, error.get("failed_generation") or "")
+    if not match or match.group(1) not in tool_names:
+        return None
+    print(f"  [llm] repaired empty arguments for {match.group(1)}")
+    call = {"name": match.group(1), "args": {}, "id": f"call_{uuid.uuid4().hex[:12]}"}
+    return AIMessage(content="", tool_calls=[call])
+
+
 def invoke_messages(
     model: Runnable, messages: list[BaseMessage], tier: Tier, tool_names: set[str] | None = None
 ) -> AIMessage:
@@ -119,7 +136,8 @@ def invoke_messages(
         try:
             return model.invoke(request)
         except Exception as exc:
-            recovered = _recover_phantom_tool_call(exc, tool_names or set())
+            names = tool_names or set()
+            recovered = _recover_phantom_tool_call(exc, names) or _repair_empty_arguments(exc, names)
             if recovered is not None:
                 return recovered
             # Before _should_retry: the rejected text may itself contain "429" or "503".

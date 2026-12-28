@@ -1,6 +1,7 @@
 r"""Phase 4 live check: an approved plan is built task by task, each task going green.
 
 Run: .venv\Scripts\python -X utf8 -m checks.phase04
+     .venv\Scripts\python -X utf8 -m checks.phase04 <run_id>   (continue a run that crashed)
 Needs .env and network access (installs pytest/ruff into a temporary venv).
 Cost: planning plus three tasks of test_engineer -> backend_dev -> qa_runner (-> debugger) is
 roughly 40-80 model calls, so a free-tier daily limit can stop it; rerun the next day if so.
@@ -11,7 +12,7 @@ import uuid
 
 from devteam.config import MAX_ACTIVATIONS, MAX_FIX_LOOPS, WORKSPACE_ROOT
 from devteam.events import read_events
-from devteam.team_graph import RUNS_ROOT, respond_to_plan, start
+from devteam.team_graph import RUNS_ROOT, respond_to_plan, resume, start
 
 REQUEST = (
     "A tiny in-memory notes API in Python (FastAPI): create a note, list notes, "
@@ -40,16 +41,20 @@ def first_activation(events: list[dict], agent: str, start_index: int, end_index
 
 
 def main() -> int:
-    run_id = f"check-phase04-{uuid.uuid4().hex[:6]}"
     problems: list[str] = []
-
-    planned = start(REQUEST, run_id)
-    if planned["status"] != "awaiting_approval":
-        print(f"planning ended with status={planned['status']} ({planned['reason']})")
+    if len(sys.argv) > 1:
+        run_id = sys.argv[1]
+        state = resume(run_id)
+    else:
+        run_id = f"check-phase04-{uuid.uuid4().hex[:6]}"
+        state = start(REQUEST, run_id)
+    if state["status"] == "awaiting_approval":
+        state = respond_to_plan(run_id, "approve")
+    elif not state["plan_approved"]:
+        print(f"planning ended with status={state['status']} ({state['reason']})")
         print("phase 4 check: FAIL: planning did not reach the approval checkpoint")
         return 1
 
-    state = respond_to_plan(run_id, "approve")
     events = read_events(RUNS_ROOT / run_id / "events.jsonl")
     board = state["task_board"]
 
