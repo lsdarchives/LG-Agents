@@ -66,13 +66,19 @@ def load_inputs(reads: list[str], state: TeamState, ws: Workspace, extra: dict[s
         None,
     )
     related_files = []
+    not_written = []
     test_files = []
     if current_task:
         for path in current_task.get("files", []):
             try:
                 related_files.append(ws.view_file(path))
             except ToolError:
-                continue
+                not_written.append(path)
+        if not_written:  # say so: a bare "(not provided)" makes agents stop and ask for the files
+            related_files.append(
+                f"Not written yet: {', '.join(not_written)}. This is expected, not a missing input: tests "
+                "are written first, from the interfaces in the design, and then the code."
+            )
         test_path = current_task.get("test_file")
         if test_path:
             try:

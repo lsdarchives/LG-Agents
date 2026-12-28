@@ -32,7 +32,7 @@ from devteam.config import (
     WORKSPACE_ROOT,
 )
 from devteam.events import EventLog
-from devteam.qa import run_task_checks, task_test_path
+from devteam.qa import ensure_requirements, run_task_checks, task_test_path
 from devteam.registry import load_registry
 from devteam.team_state import TeamState, initial_team_state
 from devteam.toolbox import Workspace
@@ -388,6 +388,9 @@ def task_agent_node(name: str, next_node: str):
             return Command(goto="finish", update={"status": "partial", "reason": reason})
 
         ws = workspace_for(state["run_id"])
+        # Here rather than in select_task: a resumed run can restart at any task agent, and
+        # backend_dev's run_tests tool installs dependencies before qa_runner does.
+        ensure_requirements(ws, stack_profile(task.get("stack")) or {})
         agent = build_agent(spec, registry.shared_rules, task_id=task["id"])
         objective = f"{name} for {task['id']}: {task['title']}"
         output = agent(

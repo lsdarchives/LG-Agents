@@ -12,6 +12,7 @@ MODEL_TIERS = {
 }
 
 RETRY_WAITS = [10, 20, 40]  # seconds to wait after each 429/503 before giving up
+MAX_TOOL_CALL_RETRIES = 2  # immediate re-asks when the provider rejects a malformed tool call
 REQUEST_TIMEOUT = 120  # seconds per LLM request
 
 REPO_ROOT = Path(__file__).resolve().parent.parent

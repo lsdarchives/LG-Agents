@@ -13,9 +13,20 @@ from langchain_core.runnables import Runnable
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
 
-from devteam.config import MODEL_TIERS, PROVIDER, REQUEST_TIMEOUT, RETRY_WAITS
+from devteam.config import (
+    MAX_TOOL_CALL_RETRIES,
+    MODEL_TIERS,
+    PROVIDER,
+    REQUEST_TIMEOUT,
+    RETRY_WAITS,
+)
 
 Tier = Literal["strong", "fast"]
+
+TOOL_CALL_NOTE = (
+    "Your last tool call was rejected because its arguments were not valid JSON. Send it again with "
+    "the arguments as one valid JSON object; for a tool without arguments, use {}."
+)
 
 
 def model_name(tier: Tier) -> str:
@@ -62,13 +73,20 @@ def invoke(tier: Tier, system: str, user: str) -> str:
     return invoke_messages(get_llm(tier), messages, tier).text
 
 
+def _tool_use_error(exc: Exception) -> dict | None:
+    """Groq's error details if it rejected the model's tool call (400 tool_use_failed), else None."""
+    body = getattr(exc, "body", None)
+    error = body.get("error", body) if isinstance(body, dict) else None
+    return error if isinstance(error, dict) and error.get("code") == "tool_use_failed" else None
+
+
 def _recover_phantom_tool_call(exc: Exception, tool_names: set[str]) -> AIMessage | None:
     """Groq + GPT-OSS sometimes sends its final JSON answer as a call to a tool that doesn't exist
     (e.g. "json"); Groq rejects it with 400 tool_use_failed. The rejected call's arguments ARE the
-    intended answer, so return them as a plain text reply. Calls to real tools are not recovered."""
-    body = getattr(exc, "body", None)
-    error = body.get("error", body) if isinstance(body, dict) else None
-    if not isinstance(error, dict) or error.get("code") != "tool_use_failed":
+    intended answer, so return them as a plain text reply. Calls to real tools are not recovered
+    here; invoke_messages asks for those again."""
+    error = _tool_use_error(exc)
+    if error is None:
         return None
     raw = error.get("failed_generation") or ""
     try:
@@ -88,17 +106,34 @@ def _recover_phantom_tool_call(exc: Exception, tool_names: set[str]) -> AIMessag
 def invoke_messages(
     model: Runnable, messages: list[BaseMessage], tier: Tier, tool_names: set[str] | None = None
 ) -> AIMessage:
-    """Invoke any chat model (e.g. one with tools bound) on a message list, retrying 429/503.
+    """Invoke any chat model (e.g. one with tools bound) on a message list.
 
+    429/503 are retried after RETRY_WAITS. A rejected, malformed tool call is asked for again at
+    once, up to MAX_TOOL_CALL_RETRIES times; the two limits are counted separately.
     `tool_names` are the tools bound to `model`; a call to any other name is treated as text.
     """
-    for attempt in range(len(RETRY_WAITS) + 1):
+    request = messages
+    attempt = 0  # 429/503 waits used
+    tool_retries = 0
+    while True:
         try:
-            return model.invoke(messages)
+            return model.invoke(request)
         except Exception as exc:
             recovered = _recover_phantom_tool_call(exc, tool_names or set())
             if recovered is not None:
                 return recovered
+            # Before _should_retry: the rejected text may itself contain "429" or "503".
+            if _tool_use_error(exc) is not None:
+                if tool_retries == MAX_TOOL_CALL_RETRIES:
+                    raise RuntimeError(
+                        f"{model_name(tier)} still sent a malformed tool call after "
+                        f"{MAX_TOOL_CALL_RETRIES} retries. Last error: {exc}"
+                    ) from exc
+                tool_retries += 1
+                print(f"  [retry] malformed tool call: asking again ({tool_retries}/{MAX_TOOL_CALL_RETRIES})")
+                # A new list: the correction must not stay in the agent's own history.
+                request = [*messages, HumanMessage(TOOL_CALL_NOTE)]
+                continue
             if not _should_retry(exc):
                 raise
             if _is_daily_quota(exc):
@@ -114,4 +149,4 @@ def invoke_messages(
             wait = RETRY_WAITS[attempt]
             print(f"  [retry] {type(exc).__name__}: waiting {wait}s ({attempt + 1}/{len(RETRY_WAITS)})")
             time.sleep(wait)
-    raise AssertionError("unreachable")
+            attempt += 1

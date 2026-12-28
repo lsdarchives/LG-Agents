@@ -12,6 +12,8 @@
 #   use_when            one line the architect reads when choosing
 #   docker_image        image the sandbox runs commands in
 #   scaffold            files every project of this stack must have
+#   dependencies        packages the first requirements.txt starts with (enough to import the app and
+#                       run its tests; pytest and ruff are always installed)
 #   install / test / lint / format / build / run / smoke   shell commands (run in the component dir)
 #   test_framework      what test_engineer writes tests in
 #   conventions         injected into builder + reviewer prompts for components of this stack
@@ -25,7 +27,8 @@ stacks:
     kind: backend
     use_when: "REST APIs, business logic, SQLite/Postgres apps; the default for most backends"
     docker_image: python:3.13-slim
-    scaffold: [pyproject.toml or requirements.txt, app/main.py, tests/]
+    scaffold: [requirements.txt, app/main.py, tests/]
+    dependencies: [fastapi, httpx]  # httpx: needed by TestClient
     install: pip install -r requirements.txt
     test: pytest -q --tb=short
     lint: ruff check .

@@ -34,6 +34,21 @@ def _fingerprint(workspace: Path) -> tuple[str, list[str]]:
     return hashlib.sha256(contents).hexdigest(), ([str(manifest)] if manifest else [])
 
 
+def ensure_requirements(workspace: Workspace, profile: dict) -> bool:
+    """Create requirements.txt from the profile's `dependencies` so QA has something to install.
+
+    Returns True if it was created. An existing manifest is left alone, and so are profiles that
+    install another way (e.g. `pip install -e .`). Builders add the other packages they import.
+    """
+    if "requirements.txt" not in profile.get("install", "") or _fingerprint(workspace.root)[1]:
+        return False
+    packages = profile.get("dependencies", [])
+    header = "# Installed before the tests run. List every third-party package the code imports."
+    workspace.create_file("requirements.txt", "\n".join([header, *packages]) + "\n")
+    print(f"[setup] created requirements.txt: {', '.join(packages) or '(no base packages)'}")
+    return True
+
+
 class _ProjectEnvironment:
     """A cached temporary venv for one run workspace; project dependencies install once per manifest."""
 

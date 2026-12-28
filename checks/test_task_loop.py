@@ -15,6 +15,7 @@ def test_approved_plan_runs_test_build_qa_per_dependency_ready_task(tmp_path, mo
     monkeypatch.setattr(team_graph, "WORKSPACE_ROOT", tmp_path / "workspace")
     monkeypatch.setattr(team_graph, "RUNS_ROOT", tmp_path / "runs")
     quality_tasks = []
+    installed_from = []  # requirements.txt as each QA run finds it
 
     def fake_build_agent(spec, shared_rules, handoff_targets=None, task_id=None):
         def fake_agent(inputs, workspace, events, objective=None):
@@ -83,6 +84,8 @@ def test_approved_plan_runs_test_build_qa_per_dependency_ready_task(tmp_path, mo
 
     def fake_quality(workspace, task_id, test_file=None):
         quality_tasks.append((task_id, test_file))
+        requirements = workspace.root / "requirements.txt"
+        installed_from.append(requirements.read_text(encoding="utf-8") if requirements.is_file() else None)
         if task_id == "T1" and quality_tasks.count(("T1", test_file)) == 1:
             return {
                 "task_id": task_id,
@@ -116,8 +119,15 @@ def test_approved_plan_runs_test_build_qa_per_dependency_ready_task(tmp_path, mo
 
     assert state["status"] == "done"
     assert [task["status"] for task in state["task_board"]] == ["done", "done"]
-    assert [task_id for task_id, _ in quality_tasks] == ["T1", "T2"]
-    assert [test_file for _, test_file in quality_tasks] == ["tests/test_t1.py", "tests/test_t2.py"]
+    # T1 fails its first QA run (see fake_quality), so it is checked twice before T2.
+    assert [task_id for task_id, _ in quality_tasks] == ["T1", "T1", "T2"]
+    assert [test_file for _, test_file in quality_tasks] == [
+        "tests/test_t1.py",
+        "tests/test_t1.py",
+        "tests/test_t2.py",
+    ]
+    # No agent here writes requirements.txt, yet it is there from the first QA run on.
+    assert all(text and {"fastapi", "httpx"} <= set(text.split()) for text in installed_from)
     assert [event["to"] for event in events if event["type"] == "handoff"] == [
         "product_manager",
         "architect",
