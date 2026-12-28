@@ -24,6 +24,7 @@ def workspace_tools(
     ws: Workspace,
     handoff_targets: dict[str, list[str]] | list[str] | None = None,
     task_id: str | None = None,
+    stack: str | None = None,
 ) -> dict[str, BaseTool]:
     """All workspace tools, bound to `ws`, keyed by the names agents.yaml uses."""
 
@@ -50,6 +51,13 @@ def workspace_tools(
 
     def write_artifact(name: str, content: str) -> str:
         """Save a team document by name (e.g. 'prd', 'design', 'tasks.json'); overwrites the old version."""
+        if ws.artifact_file(name) == "tasks.json":
+            from devteam.tasks import check_plan
+
+            try:
+                check_plan(json.loads(ws.check_json(content)))
+            except (TypeError, ValueError) as exc:
+                raise ToolError(f"plan rejected: {exc}. Correct it and call write_artifact again") from exc
         return ws.write_artifact(name, content)
 
     def read_artifact(name: str) -> str:
@@ -65,6 +73,13 @@ def workspace_tools(
             return json.dumps(run_task_checks(ws, task_id), ensure_ascii=False)
 
         fns.append(run_tests)
+        def run_command(cmd: str) -> str:
+            """Run one allowed development command in the project folder (no shell, no pipes)."""
+            from devteam.toolbox.exec import run_command as execute
+
+            return execute(ws, cmd, stack)
+
+        fns.append(run_command)
     if handoff_targets is not None:
         allowed = set(handoff_targets)
         target_reads = handoff_targets if isinstance(handoff_targets, dict) else {}
@@ -117,9 +132,10 @@ def make_tools(
     names: list[str],
     handoff_targets: dict[str, list[str]] | list[str] | None = None,
     task_id: str | None = None,
+    stack: str | None = None,
 ) -> tuple[list[BaseTool], list[str]]:
     """Return (tools for `names` that exist, names not implemented yet)."""
-    available = workspace_tools(ws, handoff_targets, task_id)
+    available = workspace_tools(ws, handoff_targets, task_id, stack)
     tools = [available[n] for n in names if n in available]
     missing = [n for n in names if n not in available]
     return tools, missing

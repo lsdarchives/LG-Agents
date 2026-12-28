@@ -21,6 +21,9 @@ class Task(TypedDict, total=False):
     test_file: str
     status: Literal["todo", "in_progress", "done", "failed"]
     fix_loops: int
+    test_fix_used: bool  # the debugger may blame the test once per task
+    fixing_test: bool  # the test_engineer is correcting the test, not writing it
+    answers: list[str]  # Tech Lead answers to questions from blocked agents
     _delete: bool  # internal reducer marker used when a human removes a task from the plan
 
 
@@ -53,6 +56,7 @@ class TeamState(TypedDict):
     last_result: dict  # last agent's result block + its name
     activations: Annotated[int, operator.add]  # each node returns 1; the reducer sums
     review_rounds: int
+    blocked_cycles: int  # blocked -> answered cycles used in this run
     status: Literal["running", "awaiting_approval", "done", "partial", "failed"]
     plan_approved: bool
     reason: str
@@ -71,6 +75,7 @@ def initial_team_state(request: str, run_id: str) -> TeamState:
         "last_result": {},
         "activations": 0,
         "review_rounds": 0,
+        "blocked_cycles": 0,
         "status": "running",
         "plan_approved": False,
         "reason": "",

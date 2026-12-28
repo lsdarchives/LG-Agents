@@ -164,7 +164,7 @@ class Workspace:
         return self.root / ARTIFACT_DIR / name
 
     @staticmethod
-    def _check_json(content: str) -> str:
+    def check_json(content: str) -> str:
         """JSON artifacts must parse. Content that is a JSON *string* holding JSON (escaped one level
         too deep, e.g. literal \\n everywhere) is unwrapped; anything else invalid is rejected."""
         try:
@@ -184,9 +184,13 @@ class Workspace:
             raise ToolError("artifact content is empty")
         path = self._artifact_path(name)
         if path.suffix == ".json":
-            content = self._check_json(content)
+            content = self.check_json(content)
         path.write_text(content, encoding="utf-8", newline="\n")
         return f"Saved artifact {path.name} ({len(content.splitlines())} lines)."
+
+    def artifact_file(self, name: str) -> str:
+        """The file name an artifact is saved under, e.g. "task_board" -> "tasks.json"."""
+        return self._artifact_path(name).name
 
     def read_artifact(self, name: str) -> str:
         """Return a team document's full text."""

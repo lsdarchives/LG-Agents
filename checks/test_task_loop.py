@@ -17,7 +17,7 @@ def test_approved_plan_runs_test_build_qa_per_dependency_ready_task(tmp_path, mo
     quality_tasks = []
     installed_from = []  # requirements.txt as each QA run finds it
 
-    def fake_build_agent(spec, shared_rules, handoff_targets=None, task_id=None):
+    def fake_build_agent(spec, shared_rules, handoff_targets=None, task_id=None, stack=None):
         def fake_agent(inputs, workspace, events, objective=None):
             events.emit("activate", agent=spec.name, objective=objective or spec.description, reads=list(inputs))
             handoff = None

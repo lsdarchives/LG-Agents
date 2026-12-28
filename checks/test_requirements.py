@@ -17,7 +17,7 @@ def test_created_file_is_what_qa_installs(tmp_path, monkeypatch):
     assert packages == ["fastapi", "httpx"]
 
     commands = []
-    monkeypatch.setattr(qa, "_run", lambda command, cwd, timeout: commands.append(command) or (0, ""))
+    monkeypatch.setattr(qa, "run_in_project", lambda command, cwd, timeout: commands.append(command) or (0, ""))
     environment = object.__new__(qa._ProjectEnvironment)  # skip __init__: it builds a real venv
     environment.python, environment.workspace, environment.fingerprint = "python", ws.root, None
     assert environment.install()[0]
@@ -43,7 +43,7 @@ def test_run_resumed_at_the_builder_gets_the_file(tmp_path, monkeypatch):
     monkeypatch.setattr(team_graph, "RUNS_ROOT", tmp_path / "runs")
     seen = []
 
-    def fake_build_agent(spec, shared_rules, task_id=None):
+    def fake_build_agent(spec, shared_rules, task_id=None, stack=None):
         def fake_agent(inputs, workspace, events, objective=None):
             seen.append((workspace.root / "requirements.txt").is_file())
             return {"result": AgentResult(status="done", summary="ok"), "raw": ""}
@@ -53,6 +53,6 @@ def test_run_resumed_at_the_builder_gets_the_file(tmp_path, monkeypatch):
     monkeypatch.setattr(team_graph, "build_agent", fake_build_agent)
     task = {"id": "T1", "title": "Create a note", "stack": "python-fastapi", "status": "in_progress"}
     state = {**initial_team_state("notes API", "resumed"), "task_board": [task], "current_task": "T1"}
-    command = team_graph.task_agent_node("backend_dev", "qa_runner")(state)
+    command = team_graph.task_agent_node("backend_dev")(state)
     assert command.goto == "qa_runner"
     assert seen == [True]

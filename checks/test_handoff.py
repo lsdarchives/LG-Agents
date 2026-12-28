@@ -2,6 +2,7 @@
 
 import json
 
+from devteam.tasks import ADVISORS
 from devteam.team_graph import (
     PLANNING_AGENTS,
     build_pipeline,
@@ -57,7 +58,12 @@ def test_supervisor_graph_has_only_phase_14_destinations():
 
 def test_supervisor_only_exposes_the_owner_of_the_next_missing_artifact():
     assert list(next_planning_targets({})) == ["product_manager"]
-    assert list(next_planning_targets({"prd": ".devteam/prd.md"})) == ["architect"]
+    after_prd = {"prd": ".devteam/prd.md"}
+    assert list(next_planning_targets(after_prd)) == ["architect", *ADVISORS]
+    # One advisor at most: with its notes written, or after it failed, only the architect is left.
+    assert list(next_planning_targets({**after_prd, "domain_notes": "n"})) == ["architect"]
+    failed_advisor = {"agent": "saas_advisor", "status": "failed"}
+    assert list(next_planning_targets(after_prd, failed_advisor)) == ["architect"]
     assert list(next_planning_targets({"prd": "p", "design": "d"})) == ["project_manager"]
     assert next_planning_targets({"prd": "p", "design": "d", "tasks": "t"}) == {"FINISH": []}
     assert next_planning_targets({}, {"agent": "product_manager", "status": "failed"}) == {"FINISH": []}

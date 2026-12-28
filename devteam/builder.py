@@ -35,6 +35,12 @@ REPAIR_NOTE = (
 )
 
 
+DATA_NOTE = (
+    "Your reply is missing the JSON object your role must return (the one with the key {key!r}). "
+    "Reply with that JSON object now, followed by the result block."
+)
+
+
 class AgentResult(BaseModel):
     """The JSON block every llm agent ends its reply with (see shared_rules in agents.yaml)."""
 
@@ -48,11 +54,10 @@ class AgentOutputError(ValueError):
     """The reply had no valid result block."""
 
 
-def parse_result(text: str) -> AgentResult:
-    """Return the LAST JSON object in `text` that has a "status" key, validated as AgentResult.
+def find_json(text: str, key: str) -> dict | None:
+    """Return the LAST JSON object in `text` that has `key`, or None.
 
-    Reviewers emit their own JSON (verdict/findings) before the result block, so we scan every
-    '{' and keep the last object that looks like a result.
+    Replies can hold several objects (a review, then the result block), so we scan every '{'.
     """
     decoder = json.JSONDecoder()
     found = None
@@ -63,8 +68,14 @@ def parse_result(text: str) -> AgentResult:
             obj, _ = decoder.raw_decode(text, i)
         except json.JSONDecodeError:
             continue
-        if isinstance(obj, dict) and "status" in obj:
+        if isinstance(obj, dict) and key in obj:
             found = obj
+    return found
+
+
+def parse_result(text: str) -> AgentResult:
+    """Return the reply's result block (its last JSON object with a "status"), validated."""
+    found = find_json(text, "status")
     if found is None:
         raise AgentOutputError("reply has no JSON block with a 'status' key")
     try:
@@ -104,9 +115,11 @@ def build_agent(
     shared_rules: str,
     handoff_targets: dict[str, list[str]] | list[str] | None = None,
     task_id: str | None = None,
+    stack: str | None = None,
 ) -> Callable[..., dict]:
     """Return agent(inputs, workspace, events=None, objective=None)
-    -> {"result", "raw", "steps", "tool_calls", "tokens"}."""
+    -> {"result", "data", "raw", "steps", "tool_calls", "tokens"}. `data` is the agent's own JSON
+    (a review, a diagnosis) when its spec has an `output_key`."""
     if spec.kind == "tool":
         raise NotImplementedError(f"{spec.name!r} is a tool node; tool nodes are built in later steps")
     system = system_prompt(spec, shared_rules)
@@ -117,7 +130,7 @@ def build_agent(
         events: EventLog | None = None,
         objective: str | None = None,
     ) -> dict:
-        tools, missing = make_tools(workspace, spec.tools, handoff_targets, task_id=task_id)
+        tools, missing = make_tools(workspace, spec.tools, handoff_targets, task_id=task_id, stack=stack)
         by_name = {t.name: t for t in tools}
         plain = get_llm(spec.model_tier)
         model = plain.bind_tools(tools) if tools else plain
@@ -220,7 +233,19 @@ def build_agent(
             have = workspace.artifacts()
             return [w for w in spec.writes if ALIASES.get(w, w).split(".")[0] not in have]
 
+        def structured_output() -> dict | None:
+            """The agent's own JSON, wherever in this activation it was sent."""
+            replies = [m.text for m in messages if isinstance(m, AIMessage)]
+            return find_json("\n".join(replies), spec.output_key) if spec.output_key else None
+
         result, raw = final_result(tool_loop(ask(model, set(by_name))))
+        data = structured_output()
+        if spec.output_key and data is None and result.status == "done":
+            messages.append(HumanMessage(DATA_NOTE.format(key=spec.output_key)))
+            ask(plain)  # the result block we have stays valid; only the JSON was missing
+            data = structured_output()
+            if data is None:
+                result = AgentResult(status="failed", summary=f"Never returned its {spec.output_key!r} JSON.")
         if result.status == "done" and (absent := missing_outputs()):
             print(f"  [{spec.name}] reported done but did not write {absent}; asking it to write them")
             messages.append(HumanMessage(OUTPUTS_NOTE.format(missing=", ".join(absent))))
@@ -235,6 +260,7 @@ def build_agent(
         emit("result", agent=spec.name, status=result.status, summary=result.summary, steps=steps, tokens=tokens)
         return {
             "result": result,
+            "data": data,
             "raw": raw,
             "steps": steps,
             "tool_calls": tool_calls,

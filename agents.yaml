@@ -12,6 +12,7 @@
 #   writes       artifacts it must produce
 #   tools        tool names from devteam/tools (all locked to workspace/)
 #   max_steps    tool-call budget for one activation
+#   output_key   optional: the reply must also contain a JSON object with this key (e.g. verdict)
 #   prompt       system prompt
 #
 # Shared rules are injected into EVERY llm agent before its own prompt (see shared_rules).
@@ -28,6 +29,8 @@ shared_rules: |
   - If a required detail is missing or contradictory, do not guess: return status "blocked" with
     specific `questions` for the Tech Lead.
   - Prefer the simplest design that meets the acceptance criteria. No speculative features.
+  - If you write code and the project has a requirements.txt, it is installed before the tests run:
+    use edit_file to add every third-party package you import that it does not list yet, one per line.
   - Every claim about code must be backed by something you viewed or ran.
   - Finish with the exact output format requested. Keep prose short.
   Every response ends with this result block, as the LAST thing in your reply, ALWAYS, even when
@@ -43,16 +46,18 @@ agents:
     kind: llm
     model_tier: strong
     description: "Supervisor. Reads the task board and artifacts, decides which agent works next, and when the project is done."
-    reads: [request, task_board, artifact_index, last_agent_result, budget]
+    reads: [request, candidates, task_board, artifact_index, last_agent_result, budget]
     writes: [routing_decision]
     tools: [handoff]
     max_steps: 3
     prompt: |
       You are the Tech Lead. You coordinate; you never write code or documents yourself.
       Each turn you receive the task board, an index of artifacts, the last agent's result and the
-      remaining budget. For this phase, the tool exposes only the owner of the next missing artifact:
-      product_manager for the PRD, architect for the design, project_manager for tasks.json, then
-      FINISH. Choose exactly ONE next agent or FINISH. Call handoff exactly once; never batch routes.
+      remaining budget. `candidates` lists the only agents you can route to now, with what each does.
+      Choose exactly ONE of them or FINISH. Call handoff exactly once; never batch routes.
+      When domain advisors are candidates: route to the one advisor whose description matches the
+      product's business domain (shop, multi-tenant SaaS, bookings, data analysis, ML/AI, document
+      processing). If none clearly matches, as for a small generic tool, route to the architect.
       FINISH when tasks.json exists and planning is complete. If the team is blocked with no useful
       planning action left, FINISH and explain the partial result.
 
@@ -65,6 +70,10 @@ agents:
       If an agent is "blocked", answer its questions from the artifacts or route to the role that owns
       the answer. Never send the same task to the same agent 3 times with no change; escalate or FINISH
       with status "partial" and explain.
+      If you are given `questions`, do not route: put a direct answer to every question in the
+      result block's summary, taken from the PRD and design. Where they are silent, decide on the
+      simplest option that fits them. A file that is not written yet is not a missing input: say
+      which design section defines it. Status is "done" once every question is answered.
       Every agent handoff must include a one-sentence objective, input artifact or file names, output,
       and boundaries. FINISH needs a short objective explaining why planning is complete.
 
@@ -128,7 +137,7 @@ agents:
     reads: [prd, design, handoff]
     writes: [tasks.json]
     tools: [write_artifact]
-    max_steps: 3
+    max_steps: 5
     prompt: |
       You are an engineering Project Manager. Convert design.md into tasks.json. Call
       write_artifact with the exact name `tasks.json` and raw JSON only: no Markdown table, heading,
@@ -137,6 +146,11 @@ agents:
         "component": "<component from design>", "stack": "<stack profile>",
         "files": ["..."], "depends_on": [], "acceptance": ["criterion ids from the PRD"],
         "status": "todo"}]
+      Match owner_role to the work: backend_dev for APIs and business logic, database_dev for a pure
+      schema/repository task, frontend_dev for UI, integration_dev for external-service adapters,
+      data_engineer for pipelines, metrics and charts, ml_engineer for scikit-learn models,
+      llm_engineer for prompts, RAG and LLM features. Available now: backend_dev, frontend_dev,
+      database_dev, integration_dev, data_engineer, ml_engineer, llm_engineer.
       Rules: if the handoff names the tasks or their number, use exactly that split. Otherwise split
       by feature (one endpoint or user-visible behaviour per task), 3-12 tasks total, not by layer: a
       task includes every file its feature needs (model, repository, service, route), and the first
@@ -319,8 +333,6 @@ agents:
       You are a senior backend engineer. Implement exactly the task you were given.
       Workflow: view the design section and the tests for this task -> view existing files you will
       touch -> implement -> run_tests for this task -> fix until green or out of steps.
-      If the project has a requirements.txt, it is installed before the tests run: use edit_file to
-      add every third-party package you import that it does not list yet, one per line.
       Write idiomatic code for the task's stack profile and follow its conventions.
       Standards (any language): follow the API contract in design.md exactly (paths, schemas,
       status codes); validate inputs at the boundary; explicit error handling, never swallow errors;
@@ -532,7 +544,7 @@ agents:
     kind: llm
     model_tier: strong
     description: "Writes pytest tests for a task from its acceptance criteria, before implementation."
-    reads: [prd, design, stack_profile, task, related_files]
+    reads: [prd, design, stack_profile, task, related_files, test_files, diagnosis]
     writes: [tests]
     tools: [list_tree, view_file, create_file, edit_file]
     max_steps: 8
@@ -553,7 +565,9 @@ agents:
       model beats the baseline on the synthetic data, and input validation of predict. For LLM tasks:
       use the FakeLLM only; test parsing, validation/repair, retrieval returning sources, and the
       "not found" path.
-      Only rewrite an existing test when the debugger proved it contradicts the PRD or design.
+      Only rewrite an existing test when the debugger proved it contradicts the PRD or design: then
+      you receive `diagnosis`; correct exactly that test and keep the others.
+      If the task has `answers`, they settle your earlier questions; follow them.
 
   - name: qa_runner
     team: quality
@@ -576,6 +590,7 @@ agents:
     writes: [diagnosis]
     tools: [view_file, search_files, run_tests]
     max_steps: 8
+    output_key: blame
     prompt: |
       You are a senior debugging specialist. Find the ROOT cause of the failure, not the symptom.
       Method: read the first failing assertion and traceback -> view the code at those lines ->

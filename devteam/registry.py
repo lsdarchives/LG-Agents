@@ -42,6 +42,7 @@ class AgentSpec(BaseModel):
     model_tier: Literal["strong", "fast"] | None = None
     tools: list[str] = []
     max_steps: int | None = Field(default=None, ge=1, le=50)
+    output_key: str | None = None  # the reply must also contain a JSON object with this key
     prompt: str = ""
 
     @model_validator(mode="after")

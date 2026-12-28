@@ -4,7 +4,6 @@ import hashlib
 import os
 import re
 import subprocess
-import sys
 import tempfile
 import threading
 import venv
@@ -14,6 +13,7 @@ from devteam.toolbox import Workspace
 
 COMMAND_TIMEOUT = 120
 MAX_REPORT_CHARS = 5000
+SECRET_NAME = re.compile(r"(API_?KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)", re.IGNORECASE)
 _ENVIRONMENTS: dict[str, "_ProjectEnvironment"] = {}
 _ENVIRONMENTS_LOCK = threading.Lock()
 
@@ -59,6 +59,7 @@ class _ProjectEnvironment:
         venv.EnvBuilder(with_pip=True).create(self.root / "venv")
         self.fingerprint: str | None = None
         self.workspace = workspace
+        self.tools: set[str] = set()
 
     def install(self) -> tuple[bool, str]:
         fingerprint, manifests = _fingerprint(self.workspace)
@@ -69,13 +70,23 @@ class _ProjectEnvironment:
             command.extend(["-r", manifests[0]])
         elif manifests:
             command.extend(["-e", str(self.workspace)])
-        code, output = _run(command, self.workspace, timeout=COMMAND_TIMEOUT)
+        code, output = run_in_project(command, self.workspace, timeout=COMMAND_TIMEOUT)
         if code == 0:
             self.fingerprint = fingerprint
         return code == 0, output
 
+    def ensure_tool(self, package: str) -> tuple[bool, str]:
+        """Install one of our own tools (e.g. bandit) on first use."""
+        if package in self.tools:
+            return True, ""
+        command = [str(self.python), "-m", "pip", "install", "--disable-pip-version-check", package]
+        code, output = run_in_project(command, self.workspace)
+        if code == 0:
+            self.tools.add(package)
+        return code == 0, output
 
-def _environment(workspace: Path) -> _ProjectEnvironment:
+
+def project_environment(workspace: Path) -> _ProjectEnvironment:
     key = str(workspace.resolve())
     with _ENVIRONMENTS_LOCK:
         environment = _ENVIRONMENTS.get(key)
@@ -85,9 +96,18 @@ def _environment(workspace: Path) -> _ProjectEnvironment:
         return environment
 
 
-def _run(command: list[str], cwd: Path, timeout: int = COMMAND_TIMEOUT) -> tuple[int | None, str]:
+def _clean_environment() -> dict[str, str]:
+    """Our environment without credentials: generated code must not see the API keys from .env."""
+    return {k: v for k, v in os.environ.items() if not SECRET_NAME.search(k)}
+
+
+def _text(output: str | bytes | None) -> str:
+    return output.decode("utf-8", errors="replace") if isinstance(output, bytes) else output or ""
+
+
+def run_in_project(command: list[str], cwd: Path, timeout: int = COMMAND_TIMEOUT) -> tuple[int | None, str]:
     env = {
-        **os.environ,
+        **_clean_environment(),
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         "PYTHONUTF8": "1",
         "PYTHONPATH": str(cwd) + os.pathsep + os.environ.get("PYTHONPATH", ""),
@@ -105,10 +125,7 @@ def _run(command: list[str], cwd: Path, timeout: int = COMMAND_TIMEOUT) -> tuple
             timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
-        output = (exc.stdout or b"") + (exc.stderr or b"")
-        if isinstance(output, bytes):
-            output = output.decode("utf-8", errors="replace")
-        return None, f"TIMEOUT after {timeout}s\n{output}"
+        return None, f"TIMEOUT after {timeout}s\n{_text(exc.stdout)}{_text(exc.stderr)}"
     return proc.returncode, (proc.stdout + proc.stderr).strip()
 
 
@@ -128,7 +145,7 @@ def run_task_checks(workspace: Workspace, task_id: str, test_file: str | None = 
         target_path = workspace.resolve(target)
         if not target_path.is_file():
             raise ValueError(f"task test file {target!r} does not exist")
-        environment = _environment(workspace.root)
+        environment = project_environment(workspace.root)
         installed, install_output = environment.install()
         if not installed:
             return {
@@ -142,13 +159,13 @@ def run_task_checks(workspace: Workspace, task_id: str, test_file: str | None = 
                 "output": _trim(f"Dependency installation failed:\n{install_output}"),
             }
 
-        fixer_code, fixer_output = _run(
+        fixer_code, fixer_output = run_in_project(
             [str(environment.python), "-m", "ruff", "check", "--fix", "."], workspace.root
         )
-        pytest_code, pytest_output = _run(
+        pytest_code, pytest_output = run_in_project(
             [str(environment.python), "-m", "pytest", "-q", "--tb=short", target], workspace.root
         )
-        lint_code, lint_output = _run(
+        lint_code, lint_output = run_in_project(
             [str(environment.python), "-m", "ruff", "check", "."], workspace.root
         )
         passed = _count(r"(\d+) passed", pytest_output)

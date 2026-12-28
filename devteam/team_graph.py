@@ -20,12 +20,12 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from devteam.artifacts import load_inputs, sync_state
-from devteam.artifacts import stack_profile
-from devteam.builder import AgentResult, build_agent
+from devteam.artifacts import load_inputs, stack_profile, sync_state
+from devteam.builder import build_agent
 from devteam.config import (
     CHECKPOINT_DB,
     MAX_ACTIVATIONS,
+    MAX_BLOCKED_CYCLES,
     MAX_FIX_LOOPS,
     RECURSION_LIMIT,
     RUNS_ROOT,
@@ -34,6 +34,7 @@ from devteam.config import (
 from devteam.events import EventLog
 from devteam.qa import ensure_requirements, run_task_checks, task_test_path
 from devteam.registry import load_registry
+from devteam.tasks import ADVISORS, BUILDERS, owner_of, validate_task_board
 from devteam.team_state import TeamState, initial_team_state
 from devteam.toolbox import Workspace
 
@@ -41,7 +42,8 @@ PLANNING_AGENTS = ["product_manager", "architect", "project_manager"]
 
 
 def next_planning_targets(artifacts: dict[str, str], last_result: dict | None = None) -> dict[str, list[str]]:
-    """Return only the role that owns the next missing planning artifact."""
+    """Return the roles that may work next: the owner of the next missing planning artifact, plus,
+    between the PRD and the design, the domain advisors (at most one is consulted)."""
     artifact_to_agent = {
         "prd": "product_manager",
         "design": "architect",
@@ -52,8 +54,20 @@ def next_planning_targets(artifacts: dict[str, str], last_result: dict | None = 
         return {"FINISH": []}
     if last_result and last_result.get("agent") == target and last_result.get("status") != "done":
         return {"FINISH": []}
+    targets = [target]
+    advised = "domain_notes" in artifacts or (last_result or {}).get("agent") in ADVISORS
+    if target == "architect" and not advised:
+        targets += ADVISORS
     registry = load_registry()
-    return {target: [read for read in registry.get(target).reads if read != "handoff"]}
+    return {name: [read for read in registry.get(name).reads if read != "handoff"] for name in targets}
+
+
+def describe_candidates(targets: dict[str, list[str]]) -> str:
+    """The agents the Tech Lead may route to now, with the one-line descriptions from agents.yaml."""
+    registry = load_registry()
+    return "\n".join(
+        f"- {name}: {registry.get(name).description}" for name in targets if name != "FINISH"
+    ) or "- FINISH: planning is complete or cannot continue"
 
 
 def planning_terminal(state: TeamState, artifacts: dict[str, str]) -> tuple[str, str] | None:
@@ -83,58 +97,6 @@ def events_for(run_id: str) -> EventLog:
     return EventLog(RUNS_ROOT / run_id / "events.jsonl")
 
 
-def validate_task_board(value: object) -> list[dict]:
-    """Validate an edited human plan before it becomes approved graph state."""
-    if not isinstance(value, list) or not value:
-        raise ValueError("the task board must be a non-empty JSON array")
-    tasks: list[dict] = []
-    ids: set[str] = set()
-    for index, task in enumerate(value, start=1):
-        if not isinstance(task, dict):
-            raise TypeError(f"task {index} must be a JSON object")
-        task_id = task.get("id")
-        if not isinstance(task_id, str) or not task_id.strip():
-            raise ValueError(f"task {index} needs a non-empty string id")
-        if task_id in ids:
-            raise ValueError(f"duplicate task id: {task_id}")
-        ids.add(task_id)
-        if not isinstance(task.get("title"), str) or not task["title"].strip():
-            raise ValueError(f"task {task_id} needs a non-empty title")
-        if "_delete" in task:
-            raise ValueError("_delete is reserved for internal task-board updates")
-        if task.get("status", "todo") != "todo":
-            raise ValueError(f"task {task_id} must have status 'todo' before implementation starts")
-        dependencies = task.get("depends_on", [])
-        if not isinstance(dependencies, list) or not all(isinstance(dep, str) for dep in dependencies):
-            raise ValueError(f"task {task_id} has invalid depends_on; use an array of task ids")
-        normalized = dict(task)
-        normalized["status"] = "todo"
-        tasks.append(normalized)
-    for task in tasks:
-        missing = sorted(set(task.get("depends_on", [])) - ids)
-        if missing:
-            raise ValueError(f"task {task['id']} depends on unknown task ids: {', '.join(missing)}")
-
-    dependencies = {task["id"]: task.get("depends_on", []) for task in tasks}
-    visiting: set[str] = set()
-    visited: set[str] = set()
-
-    def visit(task_id: str) -> None:
-        if task_id in visiting:
-            raise ValueError(f"task dependencies contain a cycle through {task_id}")
-        if task_id in visited:
-            return
-        visiting.add(task_id)
-        for dependency in dependencies[task_id]:
-            visit(dependency)
-        visiting.remove(task_id)
-        visited.add(task_id)
-
-    for task_id in dependencies:
-        visit(task_id)
-    return tasks
-
-
 def agent_node(name: str):
     """Build a worker node or the Tech Lead node that dynamically routes by Command."""
     registry = load_registry()
@@ -149,6 +111,7 @@ def agent_node(name: str):
             )
         ws = workspace_for(state["run_id"])
         current_agent = run_agent
+        extra = None
         if name == "tech_lead":
             terminal = planning_terminal(state, ws.artifacts())
             if terminal:
@@ -186,8 +149,8 @@ def agent_node(name: str):
                 )
             targets = next_planning_targets(ws.artifacts(), state.get("last_result"))
             current_agent = build_agent(spec, registry.shared_rules, handoff_targets=targets)
-        extra = None
-        if name in PLANNING_AGENTS and state.get("handoff"):
+            extra = {"candidates": describe_candidates(targets)}
+        elif state.get("handoff"):
             extra = {"handoff": json.dumps(state["handoff"], indent=2)}
         objective = (state.get("handoff") or {}).get("objective")
         out = current_agent(
@@ -371,8 +334,23 @@ def select_task(state: TeamState) -> Command:
     )
 
 
-def task_agent_node(name: str, next_node: str):
-    """Build the single backend builder path and its test/debugger task agents."""
+def _after_task_agent(name: str, task: dict, data: dict | None) -> tuple[str, str, dict]:
+    """Where a task goes after `name` finished its part: (next node, objective, task changes)."""
+    task_id, owner = task["id"], owner_of(task)
+    if name == "test_engineer" and task.get("fixing_test"):
+        return "qa_runner", f"Check {task_id} again with the corrected tests", {"fixing_test": False}
+    if name == "test_engineer":
+        return owner, f"Implement {task_id} using the approved design and tests", {}
+    if name == "debugger":
+        if (data or {}).get("blame") == "test" and not task.get("test_fix_used"):
+            changes = {"test_fix_used": True, "fixing_test": True}
+            return "test_engineer", f"Correct the test the debugger found wrong in {task_id}", changes
+        return owner, f"Apply the diagnosis and fix {task_id}", {}
+    return "qa_runner", f"Run the task quality loop for {task_id}", {}
+
+
+def task_agent_node(name: str):
+    """Build the node for an agent that works on the current task: test_engineer, debugger or a builder."""
     registry = load_registry()
     spec = registry.get(name)
 
@@ -391,7 +369,7 @@ def task_agent_node(name: str, next_node: str):
         # Here rather than in select_task: a resumed run can restart at any task agent, and
         # backend_dev's run_tests tool installs dependencies before qa_runner does.
         ensure_requirements(ws, stack_profile(task.get("stack")) or {})
-        agent = build_agent(spec, registry.shared_rules, task_id=task["id"])
+        agent = build_agent(spec, registry.shared_rules, task_id=task["id"], stack=task.get("stack"))
         objective = f"{name} for {task['id']}: {task['title']}"
         output = agent(
             load_inputs(spec.reads, state, ws),
@@ -407,7 +385,13 @@ def task_agent_node(name: str, next_node: str):
             "messages": [AIMessage(content=f"{result.status}: {summary}", name=name)],
         }
         if name == "debugger":
-            update["diagnosis"] = output.get("raw", "")
+            data = output.get("data")
+            update["diagnosis"] = json.dumps(data, indent=2) if data else output.get("raw", "")
+        if result.status == "blocked" and state.get("blocked_cycles", 0) < MAX_BLOCKED_CYCLES:
+            events_for(state["run_id"]).emit(
+                "handoff", **{"from": name}, to="tech_lead", objective=f"Answer questions about {task['id']}: {summary}"
+            )
+            return Command(goto="answer_questions", update=update)
         if result.status != "done":
             reason = f"{name} {result.status} on {task['id']}: {summary}"
             events_for(state["run_id"]).emit(
@@ -416,13 +400,9 @@ def task_agent_node(name: str, next_node: str):
             update.update(status="partial", reason=reason, task_board=[{"id": task["id"], "status": "failed"}])
             return Command(goto="finish", update=update)
 
-        handoff_objective = (
-            f"Implement {task['id']} using the approved design and tests"
-            if name == "test_engineer"
-            else f"Run the task quality loop for {task['id']}"
-            if name == "backend_dev"
-            else f"Apply the diagnosis and fix {task['id']}"
-        )
+        next_node, handoff_objective, changes = _after_task_agent(name, task, output.get("data"))
+        if changes:
+            update["task_board"] = [{"id": task["id"], **changes}]
         events_for(state["run_id"]).emit(
             "handoff",
             **{"from": name},
@@ -433,6 +413,47 @@ def task_agent_node(name: str, next_node: str):
 
     node.__name__ = name
     return node
+
+
+def answer_questions(state: TeamState) -> Command:
+    """The Tech Lead answers a blocked agent from the PRD and design, and the agent tries again."""
+    if state["activations"] >= MAX_ACTIVATIONS:
+        reason = f"maximum of {MAX_ACTIVATIONS} agent activations reached"
+        return Command(goto="finish", update={"status": "partial", "reason": reason})
+    task = _task_for_state(state)
+    blocked = state["last_result"]
+    questions = blocked.get("questions") or [blocked.get("summary", "")]
+    registry = load_registry()
+    # Same agent and prompt, but it answers in text here, so it gets no handoff tool.
+    spec = registry.get("tech_lead").model_copy(
+        update={"tools": [], "reads": ["questions", "request", "prd", "design", "task"]}
+    )
+    ws = workspace_for(state["run_id"])
+    log = events_for(state["run_id"])
+    asked = "\n".join(f"- {question}" for question in questions)
+    output = build_agent(spec, registry.shared_rules)(
+        load_inputs(spec.reads, state, ws, extra={"questions": f"{blocked['agent']} is blocked:\n{asked}"}),
+        ws,
+        log,
+        objective=f"Answer {blocked['agent']}'s questions about {task['id']}",
+    )
+    result = output["result"]
+    update = {
+        "activations": 1,
+        "blocked_cycles": state.get("blocked_cycles", 0) + 1,
+        "messages": [AIMessage(content=f"{result.status}: {result.summary}", name="tech_lead")],
+    }
+    if result.status != "done":
+        reason = f"{blocked['agent']} blocked on {task['id']} and the Tech Lead could not answer: {result.summary}"
+        log.emit("handoff", **{"from": "tech_lead"}, to="finish", objective=reason)
+        update.update(status="partial", reason=reason, task_board=[{"id": task["id"], "status": "failed"}])
+        return Command(goto="finish", update=update)
+    answers = [*task.get("answers", []), f"Q: {'; '.join(questions)}\nA: {result.summary}"]
+    update["task_board"] = [{"id": task["id"], "answers": answers}]
+    log.emit(
+        "handoff", **{"from": "tech_lead"}, to=blocked["agent"], objective=f"Continue {task['id']}: {result.summary}"
+    )
+    return Command(goto=blocked["agent"], update=update)
 
 
 def qa_runner_node(state: TeamState) -> Command:
@@ -537,15 +558,15 @@ def finish(state: TeamState) -> dict:
 def build_pipeline(checkpointer=None):
     builder = StateGraph(TeamState)
     builder.add_node("tech_lead", agent_node("tech_lead"))
-    for name in PLANNING_AGENTS:
+    for name in [*PLANNING_AGENTS, *ADVISORS]:
         builder.add_node(name, agent_node(name))
         builder.add_edge(name, "tech_lead")
     builder.add_node("approval", approval_gate)
     builder.add_node("select_task", select_task)
-    builder.add_node("test_engineer", task_agent_node("test_engineer", "backend_dev"))
-    builder.add_node("backend_dev", task_agent_node("backend_dev", "qa_runner"))
+    for name in ["test_engineer", "debugger", *BUILDERS]:
+        builder.add_node(name, task_agent_node(name))
+    builder.add_node("answer_questions", answer_questions)
     builder.add_node("qa_runner", qa_runner_node)
-    builder.add_node("debugger", task_agent_node("debugger", "backend_dev"))
     builder.add_node("finish", finish)
     builder.add_edge(START, "tech_lead")
     builder.add_edge("finish", END)
