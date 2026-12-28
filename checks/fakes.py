@@ -12,6 +12,11 @@ from devteam.team_state import initial_team_state
 
 PLANNING_FILES = {"product_manager": "prd", "architect": "design", "project_manager": "tasks.json"}
 
+APPROVALS = {
+    "code_reviewer": {"verdict": "approve", "issues": []},
+    "security_reviewer": {"verdict": "pass", "findings": []},
+}
+
 
 def task(task_id: str, owner: str = "backend_dev", **fields) -> dict:
     return {
@@ -38,7 +43,7 @@ class FakeTeam:
     def names(self) -> list[str]:
         return [name for name, _ in self.calls]
 
-    def build_agent(self, spec, shared_rules, handoff_targets=None, task_id=None, stack=None):
+    def build_agent(self, spec, shared_rules, handoff_targets=None, task_id=None, stack=None, test_target=None):
         def agent(inputs, workspace, events, objective=None):
             self.calls.append((spec.name, inputs))
             events.emit("activate", agent=spec.name, objective=objective or spec.description, reads=list(inputs))
@@ -54,7 +59,7 @@ class FakeTeam:
                 workspace.write_artifact("domain_notes", "# Rules\n")
             if spec.name in self.script and handoff is None:
                 reply = self.script[spec.name](inputs, workspace, self.names().count(spec.name)) or {}
-            data = reply.pop("data", None)
+            data = reply.pop("data", APPROVALS.get(spec.name))
             result = AgentResult(**{"status": "done", "summary": f"{spec.name} ok", **reply})
             events.emit("result", agent=spec.name, status=result.status, summary=result.summary)
             return {"result": result, "data": data, "raw": json.dumps(data) if data else "", "handoff": handoff}
@@ -84,6 +89,7 @@ def run_team(tmp_path, monkeypatch, team: FakeTeam, quality=None, run_id: str = 
     monkeypatch.setattr(
         team_graph, "run_task_checks", quality or (lambda ws, task_id, test_file=None: report(task_id=task_id))
     )
+    monkeypatch.setattr(team_graph, "scan_security", lambda ws: "bandit found no issues.")
     graph = team_graph.build_pipeline(MemorySaver())
     config = {"configurable": {"thread_id": run_id}, "recursion_limit": 200}
     graph.invoke(initial_team_state("build a small app", run_id), config)

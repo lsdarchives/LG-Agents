@@ -84,7 +84,7 @@ def test_wrong_test_goes_back_to_the_test_engineer_once(tmp_path, monkeypatch):
     team = FakeTeam([task("T1")], script={"debugger": lambda *_: {"data": {"blame": "test", "root_cause": "AC1 says 201"}}})
     state, _ = run_team(tmp_path, monkeypatch, team, quality=_fails_until(3))
     assert state["status"] == "done"
-    work = team.names()[team.names().index("test_engineer"):]
+    work = team.names()[team.names().index("test_engineer") : team.names().index("code_reviewer")]
     # First blame: the test is corrected and rechecked without the builder. Second: the builder.
     assert work == ["test_engineer", "backend_dev", "debugger", "test_engineer", "debugger", "backend_dev"]
     corrections = [inputs for name, inputs in team.calls if name == "test_engineer"]

@@ -43,7 +43,7 @@ def test_run_resumed_at_the_builder_gets_the_file(tmp_path, monkeypatch):
     monkeypatch.setattr(team_graph, "RUNS_ROOT", tmp_path / "runs")
     seen = []
 
-    def fake_build_agent(spec, shared_rules, task_id=None, stack=None):
+    def fake_build_agent(spec, shared_rules, task_id=None, stack=None, test_target=None):
         def fake_agent(inputs, workspace, events, objective=None):
             seen.append((workspace.root / "requirements.txt").is_file())
             return {"result": AgentResult(status="done", summary="ok"), "raw": ""}

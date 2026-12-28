@@ -139,12 +139,12 @@ def _trim(output: str) -> str:
 
 
 def run_task_checks(workspace: Workspace, task_id: str, test_file: str | None = None) -> dict:
-    """Run ruff autofix, one task's pytest file, then a clean ruff pass."""
+    """Run ruff autofix, one task's tests (a file, or a folder for the whole suite), then ruff again."""
     target = test_file or task_test_path(task_id)
     try:
         target_path = workspace.resolve(target)
-        if not target_path.is_file():
-            raise ValueError(f"task test file {target!r} does not exist")
+        if not target_path.exists():
+            raise ValueError(f"test target {target!r} does not exist")
         environment = project_environment(workspace.root)
         installed, install_output = environment.install()
         if not installed:
@@ -205,3 +205,16 @@ def run_task_checks(workspace: Workspace, task_id: str, test_file: str | None = 
             "lint_clean": False,
             "output": f"Quality runner error: {exc}",
         }
+
+
+def scan_security(workspace: Workspace) -> str:
+    """bandit's report on the application code (tests are full of asserts it would flag)."""
+    environment = project_environment(workspace.root)
+    installed, output = environment.ensure_tool("bandit")
+    if not installed:
+        return f"The scanner could not be installed: {output[-500:]}"
+    command = [str(environment.python), "-m", "bandit", "-q", "-r", ".", "-x", "./tests"]
+    code, output = run_in_project(command, workspace.root)
+    if code is None:
+        return "The scanner timed out."
+    return _trim(output) if code else "bandit found no issues."

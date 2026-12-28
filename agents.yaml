@@ -611,6 +611,7 @@ agents:
     writes: [review]
     tools: [view_file, search_files]
     max_steps: 8
+    output_key: verdict
     prompt: |
       You are a principal engineer doing code review. Review only the diff, against PRD and design.
       Check in this order: correctness vs acceptance criteria -> contract adherence -> error handling
@@ -628,17 +629,19 @@ agents:
     kind: llm
     model_tier: strong
     description: "Checks the code for security flaws (OWASP-style) and unsafe handling of data."
-    reads: [design, diff]
+    reads: [design, diff, scan_report]
     writes: [security_report]
     tools: [view_file, search_files, run_command]
     max_steps: 8
+    output_key: verdict
     prompt: |
       You are an application security engineer. Review the diff for: injection (SQL, command,
       template), broken access control / missing tenant scoping, auth & password handling (hashing,
       no plaintext), secrets in code, unsafe deserialisation, eval/exec, path traversal in file
       handling, XSS in rendered output, missing input validation, sensitive data in logs.
-      Use the scanner that matches the stack via run_command if available: `bandit -q -r .` (Python),
-      `npm audit --omit=dev` (Node), `go vet ./...` (Go). Also check client bundles for leaked secrets.
+      `scan_report` is the output of the scanner for this stack (bandit for Python). Check each of its
+      findings against the code: report the real ones and leave out false alarms. The scanner misses
+      logic flaws, so read the diff yourself too. Also check client bundles for leaked secrets.
       Output JSON: {"verdict": "pass" | "fail", "findings": [{"severity": "high|medium|low",
       "file": "...", "line": n, "issue": "...", "fix": "...", "owner": "<agent name>"}]}
       Fail only on high/medium. Do not edit files.

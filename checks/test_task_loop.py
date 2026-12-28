@@ -5,6 +5,7 @@ import json
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
+from checks.fakes import APPROVALS
 from devteam import team_graph
 from devteam.builder import AgentResult
 from devteam.events import read_events
@@ -17,7 +18,7 @@ def test_approved_plan_runs_test_build_qa_per_dependency_ready_task(tmp_path, mo
     quality_tasks = []
     installed_from = []  # requirements.txt as each QA run finds it
 
-    def fake_build_agent(spec, shared_rules, handoff_targets=None, task_id=None, stack=None):
+    def fake_build_agent(spec, shared_rules, handoff_targets=None, task_id=None, stack=None, test_target=None):
         def fake_agent(inputs, workspace, events, objective=None):
             events.emit("activate", agent=spec.name, objective=objective or spec.description, reads=list(inputs))
             handoff = None
@@ -71,6 +72,8 @@ def test_approved_plan_runs_test_build_qa_per_dependency_ready_task(tmp_path, mo
             elif spec.name == "backend_dev":
                 task = json.loads(inputs["task"])
                 summary = f"Implemented {task['id']}"
+            elif spec.name in APPROVALS:
+                summary = "Approved"
             elif spec.name == "debugger":
                 summary = "No diagnosis needed in the passing scenario"
             else:
@@ -78,7 +81,7 @@ def test_approved_plan_runs_test_build_qa_per_dependency_ready_task(tmp_path, mo
 
             result = AgentResult(status="done", summary=summary)
             events.emit("result", agent=spec.name, status="done", summary=summary)
-            return {"result": result, "raw": "", "handoff": handoff}
+            return {"result": result, "data": APPROVALS.get(spec.name), "raw": "", "handoff": handoff}
 
         return fake_agent
 
@@ -110,6 +113,7 @@ def test_approved_plan_runs_test_build_qa_per_dependency_ready_task(tmp_path, mo
 
     monkeypatch.setattr(team_graph, "build_agent", fake_build_agent)
     monkeypatch.setattr(team_graph, "run_task_checks", fake_quality)
+    monkeypatch.setattr(team_graph, "scan_security", lambda ws: "bandit found no issues.")
     run_id = "offline-task-loop"
     graph = team_graph.build_pipeline(MemorySaver())
     config = {"configurable": {"thread_id": run_id}, "recursion_limit": 200}
@@ -120,11 +124,13 @@ def test_approved_plan_runs_test_build_qa_per_dependency_ready_task(tmp_path, mo
     assert state["status"] == "done"
     assert [task["status"] for task in state["task_board"]] == ["done", "done"]
     # T1 fails its first QA run (see fake_quality), so it is checked twice before T2.
-    assert [task_id for task_id, _ in quality_tasks] == ["T1", "T1", "T2"]
+    # "all" is the whole-project check before the review.
+    assert [task_id for task_id, _ in quality_tasks] == ["T1", "T1", "T2", "all"]
     assert [test_file for _, test_file in quality_tasks] == [
         "tests/test_t1.py",
         "tests/test_t1.py",
         "tests/test_t2.py",
+        "tests",
     ]
     # No agent here writes requirements.txt, yet it is there from the first QA run on.
     assert all(text and {"fastapi", "httpx"} <= set(text.split()) for text in installed_from)
@@ -144,6 +150,10 @@ def test_approved_plan_runs_test_build_qa_per_dependency_ready_task(tmp_path, mo
         "backend_dev",
         "qa_runner",
         "tech_lead",
+        "qa_runner",
+        "code_reviewer",
+        "security_reviewer",
+        "tech_lead",
     ]
     assert sum(event["agent"] == "debugger" for event in events if event["type"] == "result") == 1
-    assert [event["failed"] for event in events if event["type"] == "tests"] == [1, 0, 0]
+    assert [event["failed"] for event in events if event["type"] == "tests"] == [1, 0, 0, 0]

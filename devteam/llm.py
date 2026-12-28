@@ -55,6 +55,14 @@ def get_llm(tier: Tier):
     )
 
 
+class PromptTooLarge(RuntimeError):
+    """The provider refused the request for its size; the same request can never succeed."""
+
+
+def _is_too_large(exc: Exception) -> bool:
+    return getattr(exc, "status_code", None) == 413 or "Request too large" in str(exc)
+
+
 def _should_retry(exc: Exception) -> bool:
     """True for temporary 'slow down' errors: 429 quota and 503 model overloaded."""
     text = str(exc)
@@ -152,6 +160,8 @@ def invoke_messages(
                 # A new list: the correction must not stay in the agent's own history.
                 request = [*messages, HumanMessage(TOOL_CALL_NOTE)]
                 continue
+            if _is_too_large(exc):
+                raise PromptTooLarge(str(exc)) from exc
             if not _should_retry(exc):
                 raise
             if _is_daily_quota(exc):

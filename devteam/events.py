@@ -25,6 +25,7 @@ class Activate(_Event):
     agent: str
     objective: str
     reads: list[str] = []
+    task: str | None = None
 
 
 class Handoff(_Event):
@@ -53,6 +54,7 @@ class Tests(_Event):
     passed: int
     failed: int
     lint_issues: int = 0
+    task: str | None = None  # None: the whole project
 
 
 class Blocked(_Event):
@@ -68,6 +70,7 @@ class Result(_Event):
     summary: str
     steps: int = 0
     tokens: int = 0
+    task: str | None = None
 
 
 class Finish(_Event):

@@ -13,8 +13,10 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from pydantic import BaseModel, ValidationError
 
 from devteam.artifacts import ALIASES
+from devteam.config import PROMPT_LIMITS
 from devteam.events import EventLog
-from devteam.llm import get_llm, invoke_messages
+from devteam.history import fit, short_args
+from devteam.llm import PromptTooLarge, get_llm, invoke_messages
 from devteam.registry import AgentSpec, load_registry
 from devteam.toolbox import Workspace, make_tools
 
@@ -100,22 +102,13 @@ def system_prompt(spec: AgentSpec, shared_rules: str) -> str:
     return f"{shared_rules.strip()}\n\n{spec.prompt.strip()}\n\n{work_note}"
 
 
-def _short(args: dict, limit: int = 80) -> str:
-    """One-line summary of tool arguments for logs (long content is elided)."""
-    parts = []
-    for key, value in args.items():
-        text = str(value).replace("\n", " ")
-        parts.append(f"{key}={text[:40] + '...' if len(text) > 40 else text!r}")
-    line = ", ".join(parts)
-    return line if len(line) <= limit else line[: limit - 3] + "..."
-
-
 def build_agent(
     spec: AgentSpec,
     shared_rules: str,
     handoff_targets: dict[str, list[str]] | list[str] | None = None,
     task_id: str | None = None,
     stack: str | None = None,
+    test_target: str | None = None,
 ) -> Callable[..., dict]:
     """Return agent(inputs, workspace, events=None, objective=None)
     -> {"result", "data", "raw", "steps", "tool_calls", "tokens"}. `data` is the agent's own JSON
@@ -130,14 +123,14 @@ def build_agent(
         events: EventLog | None = None,
         objective: str | None = None,
     ) -> dict:
-        tools, missing = make_tools(workspace, spec.tools, handoff_targets, task_id=task_id, stack=stack)
+        tools, missing = make_tools(workspace, spec.tools, handoff_targets, task_id=task_id, stack=stack, test_target=test_target)
         by_name = {t.name: t for t in tools}
         plain = get_llm(spec.model_tier)
         model = plain.bind_tools(tools) if tools else plain
         emit = events.emit if events else (lambda *a, **k: None)
         print(f"[{spec.name}] tier={spec.model_tier} reads={spec.reads} tools={list(by_name)}"
               + (f" (not built yet: {missing})" if missing else ""))
-        emit("activate", agent=spec.name, objective=objective or spec.description, reads=list(inputs))
+        emit("activate", agent=spec.name, objective=objective or spec.description, reads=list(inputs), task=task_id)
 
         messages = [SystemMessage(system), HumanMessage(render_inputs(spec, inputs))]
         tool_calls: list[dict] = []
@@ -147,7 +140,14 @@ def build_agent(
 
         def ask(chat_model, names: set[str] | None = None):
             nonlocal tokens
-            reply = invoke_messages(chat_model, messages, spec.model_tier, names)
+            for attempt, limit_chars in enumerate(PROMPT_LIMITS, start=1):
+                try:
+                    reply = invoke_messages(chat_model, fit(messages, limit_chars), spec.model_tier, names)
+                    break
+                except PromptTooLarge:
+                    if attempt == len(PROMPT_LIMITS):
+                        raise
+                    print(f"  [{spec.name}] request too large; shortening it")
             tokens += (getattr(reply, "usage_metadata", None) or {}).get("total_tokens", 0)
             messages.append(reply)
             return reply
@@ -181,8 +181,8 @@ def build_agent(
                         out = tool.invoke(call)  # returns a ToolMessage; errors come back as "ERROR: ..."
                     tool_calls.append({"tool": call["name"], "args": call["args"]})
                     first = str(out.content).splitlines()[0] if out.content else ""
-                    print(f"  [{spec.name}] {call['name']}({_short(call['args'])}) -> {first[:90]}")
-                    emit("tool_call", agent=spec.name, tool=call["name"], arg=_short(call["args"], 60))
+                    print(f"  [{spec.name}] {call['name']}({short_args(call['args'])}) -> {first[:90]}")
+                    emit("tool_call", agent=spec.name, tool=call["name"], arg=short_args(call["args"], 60))
                     if call["name"] == "write_artifact" and first.startswith("Saved artifact"):
                         emit("artifact_written", agent=spec.name, name=str(call["args"].get("name", "")))
                     if call["name"] == "handoff":
@@ -257,7 +257,7 @@ def build_agent(
               f"summary={result.summary[:100]!r}")
         if result.status == "blocked":
             emit("blocked", agent=spec.name, questions=result.questions)
-        emit("result", agent=spec.name, status=result.status, summary=result.summary, steps=steps, tokens=tokens)
+        emit("result", agent=spec.name, status=result.status, summary=result.summary, steps=steps, tokens=tokens, task=task_id)
         return {
             "result": result,
             "data": data,

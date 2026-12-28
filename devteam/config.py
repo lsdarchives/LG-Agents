@@ -14,6 +14,9 @@ MODEL_TIERS = {
 RETRY_WAITS = [10, 20, 40]  # seconds to wait after each 429/503 before giving up
 MAX_TOOL_CALL_RETRIES = 2  # immediate re-asks when the provider rejects a malformed tool call
 REQUEST_TIMEOUT = 120  # seconds per LLM request
+# Characters per request. Groq's free tier refuses requests over 8,000 tokens, counting tool schemas
+# and the reply. If one is still refused as too large, the next (smaller) size is tried.
+PROMPT_LIMITS = [20_000, 14_000, 10_000]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AGENTS_FILE = REPO_ROOT / "agents.yaml"
@@ -29,5 +32,7 @@ RECURSION_LIMIT = 200  # LangGraph super-steps per invoke
 MAX_ACTIVATIONS = 60  # agent activations per run
 MAX_FIX_LOOPS = 4  # debugger -> fix -> qa rounds per task
 MAX_REVIEW_ROUNDS = 2
+MAX_REGRESSION_FIXES = 2  # fix tasks for tests that pass alone but fail together
+MAX_DIFF_CHARS = 10_000  # code shown to a reviewer; keeps the prompt under Groq's 8K tokens/minute
 MAX_BLOCKED_CYCLES = 3  # blocked -> answer cycles per run
 MAX_PARALLEL_BUILDERS = 2  # free-tier rate limits

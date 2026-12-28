@@ -27,13 +27,32 @@ from devteam.config import (
     MAX_ACTIVATIONS,
     MAX_BLOCKED_CYCLES,
     MAX_FIX_LOOPS,
+    MAX_REGRESSION_FIXES,
+    MAX_REVIEW_ROUNDS,
     RECURSION_LIMIT,
     RUNS_ROOT,
     WORKSPACE_ROOT,
 )
 from devteam.events import EventLog
-from devteam.qa import ensure_requirements, run_task_checks, task_test_path
+from devteam.qa import (
+    ensure_requirements,
+    run_task_checks,
+    scan_security,
+    task_test_path,
+)
 from devteam.registry import load_registry
+from devteam.review import (
+    FULL_SUITE,
+    REVIEWERS,
+    blocking_findings,
+    describe_findings,
+    fix_task,
+    fix_tasks,
+    load_reviewed,
+    project_files,
+    render_diff,
+    save_reviewed,
+)
 from devteam.tasks import ADVISORS, BUILDERS, owner_of, validate_task_board
 from devteam.team_state import TeamState, initial_team_state
 from devteam.toolbox import Workspace
@@ -95,6 +114,23 @@ def workspace_for(run_id: str) -> Workspace:
 
 def events_for(run_id: str) -> EventLog:
     return EventLog(RUNS_ROOT / run_id / "events.jsonl")
+
+
+def _handoff(state: TeamState, sender: str, to: str, objective: str) -> None:
+    events_for(state["run_id"]).emit("handoff", **{"from": sender}, to=to, objective=objective)
+
+
+def _stop(state: TeamState, sender: str, reason: str, **update) -> Command:
+    """End the run as partial, saying why."""
+    _handoff(state, sender, "finish", reason)
+    return Command(goto="finish", update={**update, "status": "partial", "reason": reason})
+
+
+def _over_budget(state: TeamState) -> Command | None:
+    if state["activations"] < MAX_ACTIVATIONS:
+        return None
+    reason = f"maximum of {MAX_ACTIVATIONS} agent activations reached"
+    return Command(goto="finish", update={"status": "partial", "reason": reason})
 
 
 def agent_node(name: str):
@@ -291,7 +327,8 @@ def select_task(state: TeamState) -> Command:
     if selected is None:
         if tasks and all(task.get("status") == "done" for task in tasks):
             reason = f"All {len(tasks)} approved tasks passed their quality checks."
-            return Command(goto="finish", update={"status": "done", "reason": reason})
+            _handoff(state, "tech_lead", "qa_runner", "Run the whole test suite and lint together")
+            return Command(goto="full_checks", update={"status": "running", "reason": reason})
         failed = [task["id"] for task in tasks if task.get("status") == "failed"]
         reason = (
             f"Implementation stopped because tasks failed: {', '.join(failed)}."
@@ -307,7 +344,8 @@ def select_task(state: TeamState) -> Command:
         failed = {"id": selected["id"], "status": "failed"}
         return Command(goto="finish", update={"task_board": [failed], "status": "partial", "reason": reason})
 
-    test_file = task_test_path(selected["id"])
+    is_fix = selected.get("kind") == "fix"
+    test_file = selected["test_file"] if is_fix else task_test_path(selected["id"])
     update_task = {
         **selected,
         "stack": stack,
@@ -315,19 +353,20 @@ def select_task(state: TeamState) -> Command:
         "fix_loops": int(selected.get("fix_loops", 0)),
         "status": "in_progress",
     }
-    objective = f"Write task-scoped pytest coverage for {selected['id']}: {selected['title']}"
-    events_for(state["run_id"]).emit(
-        "handoff",
-        **{"from": "tech_lead"},
-        to="test_engineer",
-        objective=objective,
+    # A fix has its tests already: it starts at the owner, with the problems as its diagnosis.
+    first = owner_of(selected) if is_fix else "test_engineer"
+    objective = (
+        f"{selected['title']} ({selected['id']})"
+        if is_fix
+        else f"Write task-scoped pytest coverage for {selected['id']}: {selected['title']}"
     )
+    _handoff(state, "tech_lead", first, objective)
     return Command(
-        goto="test_engineer",
+        goto=first,
         update={
             "task_board": [update_task],
             "current_task": selected["id"],
-            "diagnosis": "",
+            "diagnosis": selected.get("diagnosis", ""),
             "status": "running",
             "reason": objective,
         },
@@ -337,7 +376,7 @@ def select_task(state: TeamState) -> Command:
 def _after_task_agent(name: str, task: dict, data: dict | None) -> tuple[str, str, dict]:
     """Where a task goes after `name` finished its part: (next node, objective, task changes)."""
     task_id, owner = task["id"], owner_of(task)
-    if name == "test_engineer" and task.get("fixing_test"):
+    if name == "test_engineer" and (task.get("fixing_test") or owner == "test_engineer"):
         return "qa_runner", f"Check {task_id} again with the corrected tests", {"fixing_test": False}
     if name == "test_engineer":
         return owner, f"Implement {task_id} using the approved design and tests", {}
@@ -369,7 +408,9 @@ def task_agent_node(name: str):
         # Here rather than in select_task: a resumed run can restart at any task agent, and
         # backend_dev's run_tests tool installs dependencies before qa_runner does.
         ensure_requirements(ws, stack_profile(task.get("stack")) or {})
-        agent = build_agent(spec, registry.shared_rules, task_id=task["id"], stack=task.get("stack"))
+        agent = build_agent(
+            spec, registry.shared_rules, task_id=task["id"], stack=task.get("stack"), test_target=task.get("test_file")
+        )
         objective = f"{name} for {task['id']}: {task['title']}"
         output = agent(
             load_inputs(spec.reads, state, ws),
@@ -479,6 +520,7 @@ def qa_runner_node(state: TeamState) -> Command:
         passed=report["passed"],
         failed=report["failed"],
         lint_issues=report["lint_issues"],
+        task=task["id"],
     )
     checks_passed = report["tests_clean"] and report["lint_clean"]
     summary = (
@@ -497,7 +539,7 @@ def qa_runner_node(state: TeamState) -> Command:
         "messages": [AIMessage(content=summary, name="qa_runner")],
     }
     if checks_passed:
-        log.emit("result", agent="qa_runner", status="done", summary=summary)
+        log.emit("result", agent="qa_runner", status="done", summary=summary, task=task["id"])
         log.emit(
             "handoff",
             **{"from": "qa_runner"},
@@ -515,7 +557,7 @@ def qa_runner_node(state: TeamState) -> Command:
     fix_loops = int(task.get("fix_loops", 0))
     if fix_loops >= MAX_FIX_LOOPS:
         reason = f"{task['id']} still fails after {MAX_FIX_LOOPS} debugger fix loops."
-        log.emit("result", agent="qa_runner", status="failed", summary=reason)
+        log.emit("result", agent="qa_runner", status="failed", summary=reason, task=task["id"])
         log.emit("handoff", **{"from": "qa_runner"}, to="finish", objective=reason)
         update.update(
             task_board=[{"id": task["id"], "status": "failed", "fix_loops": fix_loops}],
@@ -525,7 +567,7 @@ def qa_runner_node(state: TeamState) -> Command:
         return Command(goto="finish", update=update)
 
     objective = f"Diagnose the failing tests or lint for {task['id']} and identify the code owner"
-    log.emit("result", agent="qa_runner", status="failed", summary=summary)
+    log.emit("result", agent="qa_runner", status="failed", summary=summary, task=task["id"])
     log.emit("handoff", **{"from": "qa_runner"}, to="debugger", objective=objective)
     update.update(
         task_board=[{"id": task["id"], "fix_loops": fix_loops + 1}],
@@ -533,6 +575,95 @@ def qa_runner_node(state: TeamState) -> Command:
         reason=summary,
     )
     return Command(goto="debugger", update=update)
+
+
+def full_checks(state: TeamState) -> Command:
+    """Run the whole suite and lint. Tasks that pass alone can still break each other."""
+    if stop := _over_budget(state):
+        return stop
+    ws, log = workspace_for(state["run_id"]), events_for(state["run_id"])
+    report = run_task_checks(ws, "all", FULL_SUITE)
+    ws.write_artifact("test_report.json", json.dumps(report, indent=2, ensure_ascii=False))
+    log.emit("artifact_written", agent="qa_runner", name="test_report.json")
+    log.emit("tests", agent="qa_runner", **{key: report[key] for key in ("passed", "failed", "lint_issues")})
+    clean = report["tests_clean"] and report["lint_clean"]
+    counts = f"{report['passed']} passed, {report['failed']} failed, {report['lint_issues']} lint issues"
+    summary = f"Whole project: {counts}."
+    log.emit("result", agent="qa_runner", status="done" if clean else "failed", summary=summary)
+    update = {
+        "activations": 1,
+        "last_result": {"agent": "qa_runner", "status": "done" if clean else "failed", "summary": summary},
+        "messages": [AIMessage(content=summary, name="qa_runner")],
+        "reason": summary,
+    }
+    if clean:
+        _handoff(state, "qa_runner", "code_reviewer", "Review the finished project")
+        return Command(goto="code_reviewer", update=update)
+    fixes = sum(task["id"].startswith("FIX") for task in state["task_board"])
+    if fixes >= MAX_REGRESSION_FIXES:
+        return _stop(state, "qa_runner", f"The whole suite still fails after {fixes} fixes: {counts}.", **update)
+    last = state["task_board"][-1]  # the task built last is the likeliest to have broken the others
+    files = list(dict.fromkeys(path for task in state["task_board"] for path in task.get("files", [])))
+    repair = fix_task(
+        f"FIX{fixes + 1}", owner_of(last), "Make the whole test suite pass", files, report["output"], last.get("stack")
+    )
+    return Command(goto="select_task", update={**update, "task_board": [repair]})
+
+
+def reviewer_node(name: str, next_node: str):
+    """Build the node for a reviewer. Its verdict is stored; review_gate decides what happens."""
+    registry = load_registry()
+    spec = registry.get(name)
+    artifact = REVIEWERS[name][0]
+
+    def node(state: TeamState) -> Command:
+        if stop := _over_budget(state):
+            return stop
+        ws, log = workspace_for(state["run_id"]), events_for(state["run_id"])
+        reviewed = load_reviewed(RUNS_ROOT / state["run_id"] / "reviewed.json")
+        extra = {"diff": render_diff(project_files(ws), reviewed)}
+        if "scan_report" in spec.reads:
+            extra["scan_report"] = scan_security(ws)
+        stack = next((task.get("stack") for task in state["task_board"] if task.get("stack")), None)
+        output = build_agent(spec, registry.shared_rules, stack=stack)(
+            load_inputs(spec.reads, state, ws, extra=extra), ws, log, objective=spec.description
+        )
+        result, data = output["result"], output.get("data")
+        update = {
+            "activations": 1,
+            "last_result": {"agent": name, **result.model_dump()},
+            "messages": [AIMessage(content=f"{result.status}: {result.summary}", name=name)],
+        }
+        if not data:  # without a verdict nothing was reviewed: never treat that as approval
+            return _stop(state, name, f"{name} gave no verdict: {result.summary}", **update)
+        ws.write_artifact(artifact, json.dumps(data, indent=2, ensure_ascii=False))
+        log.emit("artifact_written", agent=name, name=artifact)
+        _handoff(state, name, "tech_lead" if next_node == "review_gate" else next_node, f"Verdict: {data['verdict']}")
+        return Command(goto=next_node, update={**update, "artifacts": ws.artifacts(), "reviews": {name: data}})
+
+    node.__name__ = name
+    return node
+
+
+def review_gate(state: TeamState) -> Command:
+    """Accept the project, send blocking findings to their owners, or stop at the round limit."""
+    round_number = state["review_rounds"] + 1
+    findings = blocking_findings(state["reviews"])
+    if not findings:
+        reason = f"All {len(state['task_board'])} tasks passed their checks and review round {round_number}."
+        return Command(goto="finish", update={"review_rounds": round_number, "status": "done", "reason": reason})
+    if round_number >= MAX_REVIEW_ROUNDS:
+        reason = f"Review still finds problems after {round_number} rounds: {describe_findings(findings)}"
+        return _stop(state, "tech_lead", reason, review_rounds=round_number)
+    save_reviewed(RUNS_ROOT / state["run_id"] / "reviewed.json", project_files(workspace_for(state["run_id"])))
+    return Command(
+        goto="select_task",
+        update={
+            "review_rounds": round_number,
+            "task_board": fix_tasks(findings, state["task_board"], round_number),
+            "reason": f"Review round {round_number} found {len(findings)} problems to fix.",
+        },
+    )
 
 
 def finish(state: TeamState) -> dict:
@@ -567,6 +698,10 @@ def build_pipeline(checkpointer=None):
         builder.add_node(name, task_agent_node(name))
     builder.add_node("answer_questions", answer_questions)
     builder.add_node("qa_runner", qa_runner_node)
+    builder.add_node("full_checks", full_checks)
+    builder.add_node("code_reviewer", reviewer_node("code_reviewer", "security_reviewer"))
+    builder.add_node("security_reviewer", reviewer_node("security_reviewer", "review_gate"))
+    builder.add_node("review_gate", review_gate)
     builder.add_node("finish", finish)
     builder.add_edge(START, "tech_lead")
     builder.add_edge("finish", END)
