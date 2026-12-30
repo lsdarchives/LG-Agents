@@ -6,6 +6,8 @@ real tool is asked for again, a limited number of times.
 
 import json
 
+import groq
+import httpx
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
@@ -124,3 +126,10 @@ def test_malformed_calls_do_not_use_up_rate_limit_retries(waits):
     model = FakeModel(MalformedToolCall(), *limited, MalformedToolCall(), AIMessage("ok"))
     assert invoke_messages(model, [HumanMessage("build it")], "fast", {"run_tests"}).text == "ok"
     assert waits == RETRY_WAITS
+
+
+def test_lost_connection_is_retried(waits):
+    lost = groq.APIConnectionError(request=httpx.Request("POST", "https://example.test"))
+    model = FakeModel(lost, lost, AIMessage("ok"))
+    assert invoke_messages(model, [HumanMessage("hi")], "fast").text == "ok"
+    assert waits == RETRY_WAITS[:2]

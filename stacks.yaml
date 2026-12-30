@@ -634,6 +634,7 @@ stacks:
     conventions: |
       Extract/transform/load as separate pure steps; idempotent loads (re-runs give same result);
       schema validation (pandera or explicit checks) between stages; partition by date; log row counts.
+      DuckDB 2 relations have no fetchone(): read results with fetchall().
 
   - name: dbt-duckdb
     language: sql

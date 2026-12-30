@@ -8,6 +8,8 @@ import uuid
 from functools import cache
 from typing import Literal
 
+import groq
+import httpx
 from dotenv import load_dotenv
 from langchain_core.exceptions import ModelRateLimitError
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
@@ -70,7 +72,9 @@ def _is_too_large(exc: Exception) -> bool:
 
 
 def _should_retry(exc: Exception) -> bool:
-    """True for temporary 'slow down' errors: 429 quota and 503 model overloaded."""
+    """True for problems that pass: 429 quota, 5xx or overloaded servers, and a lost connection."""
+    if isinstance(exc, (groq.APIConnectionError, groq.InternalServerError, httpx.TransportError)):
+        return True
     text = str(exc)
     return isinstance(exc, ModelRateLimitError) or any(
         code in text for code in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE")
@@ -159,12 +163,12 @@ def _invoke_with_retries(
 ) -> AIMessage:
     """Invoke with the retries each kind of error deserves.
 
-    429/503 are retried after RETRY_WAITS. A rejected, malformed tool call is asked for again at
+    429, 5xx and connection errors are retried after RETRY_WAITS. A rejected, malformed tool call is asked for again at
     once, up to MAX_TOOL_CALL_RETRIES times; the two limits are counted separately.
     `names` are the tools bound to `model`; a call to any other name is treated as text.
     """
     request = messages
-    attempt = 0  # 429/503 waits used
+    attempt = 0  # RETRY_WAITS used
     tool_retries = 0
     while True:
         try:
@@ -196,7 +200,7 @@ def _invoke_with_retries(
                 ) from exc
             if attempt == len(RETRY_WAITS):
                 raise RuntimeError(
-                    f"Still rate-limited/overloaded after {len(RETRY_WAITS)} retries. "
+                    f"Still rate-limited, overloaded or unreachable after {len(RETRY_WAITS)} retries. "
                     f"Last error: {exc}"
                 ) from exc
             wait = max(RETRY_WAITS[attempt], round(_suggested_wait(exc)))

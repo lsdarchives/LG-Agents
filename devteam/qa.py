@@ -6,13 +6,17 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 import venv
 from pathlib import Path
 
 from devteam.claims import held_by_others
+from devteam.config import RETRY_WAITS
 from devteam.toolbox import Workspace
 
 COMMAND_TIMEOUT = 120
+# pip's words for "no internet". That is nobody's bug, so it must never count as a failed test.
+NETWORK_ERROR = re.compile(r"NameResolutionError|getaddrinfo failed|NewConnectionError|ConnectTimeoutError|ReadTimeoutError")
 INSTALL_TIMEOUT = 900  # PyTorch and TensorFlow are hundreds of megabytes
 MAX_REPORT_CHARS = 5000
 SECRET_NAME = re.compile(r"(API_?KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)", re.IGNORECASE)
@@ -68,6 +72,22 @@ def ensure_project_files(workspace: Workspace, profile: dict) -> None:
                 target.write_text(content, encoding="utf-8", newline="\n")
 
 
+class NetworkDown(RuntimeError):
+    """Packages can't be downloaded. The run stops here and can be resumed when the connection is back."""
+
+
+def _pip_install(command: list[str], cwd: Path) -> tuple[int | None, str]:
+    """Run a pip install, waiting and trying again if the connection is the problem."""
+    for wait in [*RETRY_WAITS, None]:
+        code, output = run_in_project(command, cwd, timeout=INSTALL_TIMEOUT)
+        if code == 0 or not NETWORK_ERROR.search(output):
+            return code, output
+        if wait is not None:
+            print(f"  [setup] no connection to the package index: trying again in {wait}s")
+            time.sleep(wait)
+    raise NetworkDown("Packages could not be downloaded: no internet connection. Resume the run when it is back.")
+
+
 class _ProjectEnvironment:
     """A cached temporary venv for one run workspace; project dependencies install once per manifest."""
 
@@ -94,7 +114,7 @@ class _ProjectEnvironment:
             command.extend(["-r", manifests[0]])
         elif manifests:
             command.extend(["-e", str(self.workspace)])
-        code, output = run_in_project(command, self.workspace, timeout=INSTALL_TIMEOUT)
+        code, output = _pip_install(command, self.workspace)
         if code == 0:
             self.fingerprint = fingerprint
         return code == 0, output
@@ -105,7 +125,7 @@ class _ProjectEnvironment:
             if package in self.tools:
                 return True, ""
             command = [str(self.python), "-m", "pip", "install", "--disable-pip-version-check", package]
-            code, output = run_in_project(command, self.workspace)
+            code, output = _pip_install(command, self.workspace)
             if code == 0:
                 self.tools.add(package)
             return code == 0, output
@@ -225,6 +245,8 @@ def run_task_checks(
             "lint_clean": lint_code == 0,
             "output": _trim(output),
         }
+    except NetworkDown:  # stop the run; reported as a failure, it would send a builder after a bug that isn't there
+        raise
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         return {
             "task_id": task_id,

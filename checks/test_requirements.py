@@ -8,6 +8,7 @@ import pytest
 from devteam import qa, team_graph
 from devteam.artifacts import stack_profile
 from devteam.builder import AgentResult
+from devteam.config import RETRY_WAITS
 from devteam.qa import ensure_requirements, run_in_project
 from devteam.team_state import initial_team_state
 from devteam.toolbox import Workspace
@@ -67,3 +68,39 @@ def test_project_may_use_its_own_pytest_plugins(tmp_path, monkeypatch):
     monkeypatch.delenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", raising=False)
     show = "import os; print(os.environ.get('PYTEST_DISABLE_PLUGIN_AUTOLOAD'))"
     assert run_in_project([sys.executable, "-c", show], tmp_path) == (0, "None")
+
+
+NO_INTERNET = "NameResolutionError: Failed to resolve 'pypi.org' ([Errno 11001] getaddrinfo failed)"
+
+
+def _pip(monkeypatch, *results):
+    """Script pip's results; returns the waits between them."""
+    outcomes, waits = iter(results), []
+    monkeypatch.setattr(qa, "run_in_project", lambda command, cwd, timeout=0: next(outcomes))
+    monkeypatch.setattr(qa.time, "sleep", waits.append)
+    return waits
+
+
+def test_install_waits_for_the_connection(tmp_path, monkeypatch):
+    waits = _pip(monkeypatch, (1, NO_INTERNET), (0, "installed"))
+    assert qa._pip_install(["pip"], tmp_path) == (0, "installed") and len(waits) == 1
+
+
+def test_no_internet_stops_the_run_instead_of_blaming_the_code(tmp_path, monkeypatch):
+    waits = _pip(monkeypatch, *[(1, NO_INTERNET)] * 9)
+    with pytest.raises(qa.NetworkDown, match="Resume the run"):
+        qa._pip_install(["pip"], tmp_path)
+    assert waits == RETRY_WAITS
+
+
+def test_wrong_package_name_is_still_the_codes_fault(tmp_path, monkeypatch):
+    waits = _pip(monkeypatch, (1, "ERROR: No matching distribution found for fastapii"))
+    assert qa._pip_install(["pip"], tmp_path)[0] == 1 and not waits
+
+
+def test_quality_check_does_not_report_no_internet_as_a_failed_test(tmp_path, monkeypatch):
+    ws = Workspace(tmp_path)
+    ws.create_file("tests/test_t1.py", "def test_ok():\n    assert True\n")
+    _pip(monkeypatch, *[(1, NO_INTERNET)] * 9)
+    with pytest.raises(qa.NetworkDown):
+        qa.run_task_checks(ws, "T1")
