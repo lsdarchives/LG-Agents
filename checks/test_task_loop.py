@@ -5,7 +5,7 @@ import json
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
-from checks.fakes import APPROVALS
+from checks.fakes import APPROVALS, offline_checks
 from devteam import team_graph
 from devteam.builder import AgentResult
 from devteam.events import read_events
@@ -74,6 +74,11 @@ def test_approved_plan_runs_test_build_qa_per_dependency_ready_task(tmp_path, mo
                 summary = f"Implemented {task['id']}"
             elif spec.name in APPROVALS:
                 summary = "Approved"
+            elif spec.name == "devops":
+                summary = "Packaged"
+            elif spec.name == "docs_writer":
+                workspace.create_file("README.md", "# App\n")
+                summary = "Documented"
             elif spec.name == "debugger":
                 summary = "No diagnosis needed in the passing scenario"
             else:
@@ -113,7 +118,7 @@ def test_approved_plan_runs_test_build_qa_per_dependency_ready_task(tmp_path, mo
 
     monkeypatch.setattr(team_graph, "build_agent", fake_build_agent)
     monkeypatch.setattr(team_graph, "run_task_checks", fake_quality)
-    monkeypatch.setattr(team_graph, "scan_security", lambda ws: "bandit found no issues.")
+    offline_checks(monkeypatch)
     run_id = "offline-task-loop"
     graph = team_graph.build_pipeline(MemorySaver())
     config = {"configurable": {"thread_id": run_id}, "recursion_limit": 200}
@@ -154,6 +159,10 @@ def test_approved_plan_runs_test_build_qa_per_dependency_ready_task(tmp_path, mo
         "code_reviewer",
         "security_reviewer",
         "tech_lead",
+        "devops",
+        "qa_runner",
+        "docs_writer",
+        "finish",
     ]
     assert sum(event["agent"] == "debugger" for event in events if event["type"] == "result") == 1
-    assert [event["failed"] for event in events if event["type"] == "tests"] == [1, 0, 0, 0]
+    assert [event["failed"] for event in events if event["type"] == "tests"] == [1, 0, 0, 0, 0]

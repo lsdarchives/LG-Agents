@@ -29,7 +29,7 @@ stacks:
     use_when: "REST APIs, business logic, SQLite/Postgres apps; the default for most backends"
     docker_image: python:3.13-slim
     scaffold: [requirements.txt, app/main.py, tests/]
-    dependencies: [fastapi, httpx]  # httpx: needed by TestClient
+    dependencies: [fastapi, uvicorn, httpx]  # uvicorn: `run`; httpx: needed by TestClient
     starter_files:
       ruff.toml: |
         # FastAPI declares dependencies and parameters as calls in argument defaults, which B008 flags.
@@ -47,6 +47,7 @@ stacks:
     smoke: python -c "from fastapi.testclient import TestClient; from app.main import app; assert TestClient(app).get('/health').status_code == 200"
     test_framework: pytest + FastAPI TestClient
     conventions: |
+      app/main.py defines `app` and GET /health, which returns 200 {"status": "ok"} (the first task adds it).
       Type hints everywhere; pydantic models for request/response; routes -> services -> repositories;
       parameterised SQL; no bare except; config from environment variables.
 

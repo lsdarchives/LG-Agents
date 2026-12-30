@@ -39,7 +39,7 @@ def test_planted_sql_injection_goes_to_the_owner_of_the_file(tmp_path, monkeypat
     assert state["status"] == "done" and state["review_rounds"] == 2
     # The reviewer named backend_dev, but database_dev's task contains the file.
     after_review = team.names()[team.names().index("security_reviewer") + 1 :]
-    assert after_review == ["database_dev", "code_reviewer", "security_reviewer"]
+    assert after_review == ["database_dev", "code_reviewer", "security_reviewer", "devops", "docs_writer"]
     repair = [inputs for name, inputs in team.calls if name == "database_dev"][1]
     assert "SQL injection" in repair["diagnosis"]
     # The fix had to pass the whole suite, and nothing already done was built again.

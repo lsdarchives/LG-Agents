@@ -32,6 +32,7 @@ RECURSION_LIMIT = 200  # LangGraph super-steps per invoke
 MAX_ACTIVATIONS = 60  # agent activations per run
 MAX_FIX_LOOPS = 4  # debugger -> fix -> qa rounds per task
 MAX_REVIEW_ROUNDS = 2
+MAX_OPS_ATTEMPTS = 2  # devops activations to get a clean install working
 MAX_REGRESSION_FIXES = 2  # fix tasks for tests that pass alone but fail together
 MAX_DIFF_CHARS = 10_000  # code shown to a reviewer; keeps the prompt under Groq's 8K tokens/minute
 MAX_BLOCKED_CYCLES = 3  # blocked -> answer cycles per task

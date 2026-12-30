@@ -672,28 +672,31 @@ agents:
     kind: llm
     model_tier: fast
     description: "Adds run scripts, requirements, Dockerfile and a smoke check so the app starts."
-    reads: [design, stacks_used, related_files]
+    reads: [design, stacks_used, related_files, ops_report]
     writes: [code]
     tools: [list_tree, view_file, create_file, edit_file, run_command]
     max_steps: 8
     prompt: |
       You are a senior DevOps engineer. Make every component runnable using its stack profile:
-      pinned dependencies (requirements.txt / package-lock.json / go.sum), the profile's run command,
-      .env.example (no real secrets), one small Dockerfile per component (slim base, non-root user,
-      multi-stage for built frontends/Go), a docker-compose.yml when there is more than one component,
-      and the profile's smoke check passing. Do not change application logic.
+      .env.example (every variable the code reads, no real secrets) and one small Dockerfile per
+      component that uses the profile's docker_image and run command (slim base, dependencies
+      installed before the code is copied, non-root user, multi-stage for built frontends/Go), plus a
+      docker-compose.yml only when there is more than one component. requirements.txt is already
+      pinned to the tested versions. You cannot change application code: it is tested and reviewed.
+      Docker may not be installed, so do not try to build the image. If you get an `ops_report`, the
+      clean install failed after your last change: fix what it shows.
 
   - name: docs_writer
     team: ops
     kind: llm
     model_tier: fast
-    description: "Writes the README and fills missing docstrings once everything passes."
-    reads: [prd, design, related_files, test_report]
+    description: "Writes the README once everything passes."
+    reads: [prd, design, stacks_used, related_files, test_report]
     writes: [docs]
     tools: [list_tree, view_file, create_file, edit_file]
     max_steps: 6
     prompt: |
       You are a technical writer for developers. Write README.md: what it does (from PRD), features,
       setup, run, test, API endpoint table (from design), project structure, mocked services and
-      limitations. Add docstrings only where public functions lack them. Do not change behaviour.
-      Accurate over impressive: only document what exists.
+      limitations. Accurate over impressive: only document what exists, and take commands from the
+      stack profile. You write README.md (and docs/*.md if really needed), never code.

@@ -28,6 +28,7 @@ from devteam.config import (
     MAX_ACTIVATIONS,
     MAX_BLOCKED_CYCLES,
     MAX_FIX_LOOPS,
+    MAX_OPS_ATTEMPTS,
     MAX_PARALLEL_BUILDERS,
     MAX_REGRESSION_FIXES,
     MAX_REVIEW_ROUNDS,
@@ -38,6 +39,13 @@ from devteam.config import (
     WORKSPACE_ROOT,
 )
 from devteam.events import EventLog
+from devteam.ops import (
+    check_clean_install,
+    ops_guard,
+    pin_requirements,
+    smoke_in_project,
+    stacks_used,
+)
 from devteam.qa import (
     ensure_project_files,
     report_artifact,
@@ -592,11 +600,14 @@ def full_checks(state: TeamState) -> Command:
         return stop
     ws, log = workspace_for(state["run_id"]), events_for(state["run_id"])
     report = run_task_checks(ws, "all", FULL_SUITE)
+    smoke_ok, smoke_output = smoke_in_project(ws, stacks_used(state["task_board"]))
+    report["output"] += f"\n\n{smoke_output}"
     ws.write_artifact("test_report.json", json.dumps(report, indent=2, ensure_ascii=False))
     log.emit("artifact_written", agent="qa_runner", name="test_report.json")
     log.emit("tests", agent="qa_runner", **{key: report[key] for key in ("passed", "failed", "lint_issues")})
-    clean = report["tests_clean"] and report["lint_clean"]
+    clean = report["tests_clean"] and report["lint_clean"] and smoke_ok
     counts = f"{report['passed']} passed, {report['failed']} failed, {report['lint_issues']} lint issues"
+    counts += "" if smoke_ok else ", smoke check failed"
     summary = f"Whole project: {counts}."
     log.emit("result", agent="qa_runner", status="done" if clean else "failed", summary=summary)
     update = {
@@ -610,11 +621,11 @@ def full_checks(state: TeamState) -> Command:
         return Command(goto="code_reviewer", update=update)
     fixes = sum(task["id"].startswith("FIX") for task in state["task_board"])
     if fixes >= MAX_REGRESSION_FIXES:
-        return _stop(state, "qa_runner", f"The whole suite still fails after {fixes} fixes: {counts}.", **update)
+        return _stop(state, "qa_runner", f"The whole project still fails after {fixes} fixes: {counts}.", **update)
     last = state["task_board"][-1]  # the task built last is the likeliest to have broken the others
     files = list(dict.fromkeys(path for task in state["task_board"] for path in task.get("files", [])))
     repair = fix_task(
-        f"FIX{fixes + 1}", owner_of(last), "Make the whole test suite pass", files, report["output"], last.get("stack")
+        f"FIX{fixes + 1}", owner_of(last), "Make the whole test suite and smoke check pass", files, report["output"], last.get("stack")
     )
     return Command(goto="select_task", update={**update, "task_board": [repair]})
 
@@ -660,7 +671,8 @@ def review_gate(state: TeamState) -> Command:
     findings = blocking_findings(state["reviews"])
     if not findings:
         reason = f"All {len(state['task_board'])} tasks passed their checks and review round {round_number}."
-        return Command(goto="finish", update={"review_rounds": round_number, "status": "done", "reason": reason})
+        _handoff(state, "tech_lead", "devops", "Package the project so it installs and starts anywhere")
+        return Command(goto="devops", update={"review_rounds": round_number, "reason": reason})
     if round_number >= MAX_REVIEW_ROUNDS:
         reason = f"Review still finds problems after {round_number} rounds: {describe_findings(findings)}"
         return _stop(state, "tech_lead", reason, review_rounds=round_number)
@@ -673,6 +685,74 @@ def review_gate(state: TeamState) -> Command:
             "reason": f"Review round {round_number} found {len(findings)} problems to fix.",
         },
     )
+
+
+def ops_node(name: str):
+    """Build the node for devops or docs_writer, who work on the finished project as a whole."""
+    registry = load_registry()
+    spec = registry.get(name)
+
+    def node(state: TeamState) -> Command:
+        if stop := _over_budget(state):
+            return stop
+        project = workspace_for(state["run_id"])
+        profiles = stacks_used(state["task_board"])
+        if name == "devops" and not state["ops_attempts"]:
+            pins = pin_requirements(project)
+            print(f"[setup] pinned requirements.txt: {', '.join(pins) or '(nothing to pin)'}")
+        requirements = project.root / "requirements.txt"
+        pinned = requirements.read_text(encoding="utf-8") if requirements.is_file() else "(none)"
+        fields = ("name", "docker_image", "install", "test", "run", "smoke")
+        extra = {
+            "stacks_used": json.dumps([{key: p.get(key) for key in fields} for p in profiles], indent=1),
+            "related_files": f"Project files:\n{project.list_tree(4)}\n\nrequirements.txt:\n{pinned}",
+        }
+        if name == "devops" and state["ops_attempts"]:
+            extra["ops_report"] = project.read_artifact("ops_report.json")
+        ws = Workspace(project.root, guard=ops_guard(name))
+        stack = profiles[0]["name"] if profiles else None
+        output = build_agent(spec, registry.shared_rules, stack=stack)(
+            load_inputs(spec.reads, state, ws, extra=extra), ws, events_for(state["run_id"]), objective=spec.description
+        )
+        result = output["result"]
+        update = {
+            "activations": 1,
+            "last_result": {"agent": name, **result.model_dump()},
+            "messages": [AIMessage(content=f"{result.status}: {result.summary}", name=name)],
+        }
+        if name == "devops":  # whatever it reports, the clean install decides
+            _handoff(state, name, "qa_runner", "Install from scratch, run every test and the smoke check")
+            return Command(goto="ops_checks", update={**update, "ops_attempts": state["ops_attempts"] + 1})
+        if not (project.root / "README.md").is_file():
+            return _stop(state, name, f"README.md was not written: {result.summary}", **update)
+        reason = f"{state['reason']} It installs from scratch, passes its smoke check and has a README."
+        _handoff(state, name, "finish", reason)
+        return Command(goto="finish", update={**update, "status": "done", "reason": reason})
+
+    node.__name__ = name
+    return node
+
+
+def ops_checks(state: TeamState) -> Command:
+    """Prove the project works for someone who just downloaded it."""
+    if stop := _over_budget(state):
+        return stop
+    ws, log = workspace_for(state["run_id"]), events_for(state["run_id"])
+    report = check_clean_install(ws, stacks_used(state["task_board"]))
+    ws.write_artifact("ops_report.json", json.dumps(report, indent=2, ensure_ascii=False))
+    log.emit("artifact_written", agent="qa_runner", name="ops_report.json")
+    log.emit("tests", agent="qa_runner", **{key: report[key] for key in ("passed", "failed", "lint_issues")})
+    smoke = "smoke check passed" if report["smoke_ok"] else "smoke check failed"
+    summary = f"Clean install: {report['passed']} passed, {report['failed']} failed, {smoke}."
+    log.emit("result", agent="qa_runner", status="done" if report["ok"] else "failed", summary=summary)
+    update = {"activations": 1, "messages": [AIMessage(content=summary, name="qa_runner")]}
+    if report["ok"]:
+        _handoff(state, "qa_runner", "docs_writer", "Document the finished project")
+        return Command(goto="docs_writer", update=update)
+    if state["ops_attempts"] >= MAX_OPS_ATTEMPTS:
+        return _stop(state, "qa_runner", f"Still failing after {state['ops_attempts']} attempts. {summary}", **update)
+    _handoff(state, "qa_runner", "devops", f"Fix the packaging. {summary}")
+    return Command(goto="devops", update=update)
 
 
 def finish(state: TeamState) -> dict:
@@ -711,6 +791,9 @@ def build_pipeline(checkpointer=None):
     builder.add_node("code_reviewer", reviewer_node("code_reviewer", "security_reviewer"))
     builder.add_node("security_reviewer", reviewer_node("security_reviewer", "review_gate"))
     builder.add_node("review_gate", review_gate)
+    builder.add_node("devops", ops_node("devops"))
+    builder.add_node("ops_checks", ops_checks)
+    builder.add_node("docs_writer", ops_node("docs_writer"))
     builder.add_node("finish", finish)
     builder.add_edge(START, "tech_lead")
     builder.add_edge("finish", END)

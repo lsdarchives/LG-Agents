@@ -66,6 +66,7 @@ class TeamState(TypedDict):
     last_result: Annotated[dict, latest]  # last agent's result block + its name
     activations: Annotated[int, operator.add]  # each node returns 1; the reducer sums
     review_rounds: int
+    ops_attempts: int
     reviews: Annotated[dict[str, dict], merge_dicts]  # reviewer -> its latest JSON verdict
     blocked_cycles: Annotated[int, operator.add]  # blocked -> answered cycles used in this run
     status: Annotated[Literal["running", "awaiting_approval", "done", "partial", "failed"], latest]
@@ -86,6 +87,7 @@ def initial_team_state(request: str, run_id: str) -> TeamState:
         "last_result": {},
         "activations": 0,
         "review_rounds": 0,
+        "ops_attempts": 0,
         "reviews": {},
         "blocked_cycles": 0,
         "status": "running",

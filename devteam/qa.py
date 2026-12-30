@@ -162,7 +162,12 @@ def _trim(output: str) -> str:
     return output if len(output) <= MAX_REPORT_CHARS else output[-MAX_REPORT_CHARS:]
 
 
-def run_task_checks(workspace: Workspace, task_id: str, test_file: str | None = None) -> dict:
+def run_task_checks(
+    workspace: Workspace,
+    task_id: str,
+    test_file: str | None = None,
+    environment: _ProjectEnvironment | None = None,
+) -> dict:
     """Run ruff autofix, one task's tests (a file, or a folder for the whole suite), then ruff again.
 
     Files a parallel task is still writing are left out of the lint: they aren't this task's work.
@@ -172,7 +177,7 @@ def run_task_checks(workspace: Workspace, task_id: str, test_file: str | None = 
         target_path = workspace.resolve(target)
         if not target_path.exists():
             raise ValueError(f"test target {target!r} does not exist")
-        environment = project_environment(workspace.root)
+        environment = environment or project_environment(workspace.root)
         installed, install_output = environment.install()
         if not installed:
             return {

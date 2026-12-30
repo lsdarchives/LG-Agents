@@ -59,6 +59,8 @@ class FakeTeam:
                 workspace.write_artifact(name, json.dumps(self.board) if name == "tasks.json" else f"# {name}\n")
             elif spec.name.endswith("_advisor"):
                 workspace.write_artifact("domain_notes", "# Rules\n")
+            elif spec.name == "docs_writer":
+                workspace.create_file("README.md", "# App\n")
             if spec.name in self.script and handoff is None:
                 reply = self.script[spec.name](inputs, workspace, self.names().count(spec.name)) or {}
             data = reply.pop("data", APPROVALS.get(spec.name))
@@ -83,6 +85,14 @@ def report(passed: bool = True, **fields) -> dict:
     }
 
 
+def offline_checks(monkeypatch) -> None:
+    """Replace the checks that install packages or start the generated app."""
+    monkeypatch.setattr(team_graph, "scan_security", lambda ws: "bandit found no issues.")
+    monkeypatch.setattr(team_graph, "smoke_in_project", lambda ws, profiles: (True, "smoke ok"))
+    monkeypatch.setattr(team_graph, "pin_requirements", lambda ws: [])
+    monkeypatch.setattr(team_graph, "check_clean_install", lambda ws, profiles: report(smoke_ok=True, ok=True))
+
+
 def run_team(tmp_path, monkeypatch, team: FakeTeam, quality=None, run_id: str = "offline") -> tuple[dict, list[dict]]:
     """Plan, approve and build with `team`; returns (final state, events)."""
     monkeypatch.setattr(team_graph, "WORKSPACE_ROOT", tmp_path / "workspace")
@@ -91,7 +101,7 @@ def run_team(tmp_path, monkeypatch, team: FakeTeam, quality=None, run_id: str = 
     monkeypatch.setattr(
         team_graph, "run_task_checks", quality or (lambda ws, task_id, test_file=None: report(task_id=task_id))
     )
-    monkeypatch.setattr(team_graph, "scan_security", lambda ws: "bandit found no issues.")
+    offline_checks(monkeypatch)
     graph = team_graph.build_pipeline(MemorySaver())
     config = {"configurable": {"thread_id": run_id}, "recursion_limit": 200}
     graph.invoke(initial_team_state("build a small app", run_id), config)

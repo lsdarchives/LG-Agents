@@ -16,7 +16,7 @@ def test_created_file_is_what_qa_installs(tmp_path, monkeypatch):
     ws = Workspace(tmp_path)
     assert ensure_requirements(ws, stack_profile("python-fastapi"))
     packages = (tmp_path / "requirements.txt").read_text(encoding="utf-8").splitlines()[1:]
-    assert packages == ["fastapi", "httpx"]
+    assert packages == ["fastapi", "uvicorn", "httpx"]
 
     commands = []
     monkeypatch.setattr(qa, "run_in_project", lambda command, cwd, timeout: commands.append(command) or (0, ""))

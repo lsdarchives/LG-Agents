@@ -40,7 +40,11 @@ def stack_catalog() -> str:
     data = yaml.safe_load(STACKS_FILE.read_text(encoding="utf-8"))
     docker = shutil.which("docker") is not None
     stacks = [s for s in data["stacks"] if docker or s.get("language") == "python"]
-    lines = [f"- {s['name']} ({s.get('language')}, {s.get('kind')}): {s.get('use_when', '')}" for s in stacks]
+    lines = [
+        f"- {s['name']} ({s.get('language')}, {s.get('kind')}): {s.get('use_when', '')}. "
+        f"Must have: {', '.join(s.get('scaffold', []))}"
+        for s in stacks
+    ]
     note = "" if docker else "\n(Only Python stacks are available: Docker is not installed.)"
     return f"default: {data.get('default_stack')}\n" + "\n".join(lines) + note
 
