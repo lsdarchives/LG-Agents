@@ -12,6 +12,7 @@ MODEL_TIERS = {
 }
 
 RETRY_WAITS = [10, 20, 40]  # seconds to wait after each 429/503 before giving up
+MAX_FILE_REMINDERS = 2  # times an agent that stops early is told which files of its task are missing
 MAX_TOOL_CALL_RETRIES = 2  # immediate re-asks when the provider rejects a malformed tool call
 REQUEST_TIMEOUT = 120  # seconds per LLM request
 # Characters per request. Groq's free tier refuses requests over 8,000 tokens, counting tool schemas

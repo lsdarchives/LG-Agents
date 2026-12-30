@@ -472,6 +472,15 @@ def _after_task_agent(name: str, task: dict, data: dict | None) -> tuple[str, st
     return "qa_runner", f"Run the task quality loop for {task_id}", {}
 
 
+def _expected_files(name: str, task: dict) -> list[str]:
+    """The files that must exist when `name` is done with this task."""
+    if name == "test_engineer":
+        return [task["test_file"]] if task.get("test_file") else []
+    if name in BUILDERS:  # tests in the file list are the test engineer's work
+        return [path for path in task.get("files", []) if not path.startswith("tests/")]
+    return []
+
+
 def task_agent_node(name: str):
     """Build the node for an agent that works on the current task: test_engineer, debugger or a builder."""
     registry = load_registry()
@@ -492,7 +501,12 @@ def task_agent_node(name: str):
         claim(root, task["id"], [*task.get("files", []), task.get("test_file") or task_test_path(task["id"])])
         ws = Workspace(root, guard=TaskGuard(root, task, name))
         agent = build_agent(
-            spec, registry.shared_rules, task_id=task["id"], stack=task.get("stack"), test_target=task.get("test_file")
+            spec,
+            registry.shared_rules,
+            task_id=task["id"],
+            stack=task.get("stack"),
+            test_target=task.get("test_file"),
+            expected_files=_expected_files(name, task),
         )
         output = agent(
             load_inputs(spec.reads, state, ws),

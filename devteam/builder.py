@@ -13,7 +13,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from pydantic import BaseModel, ValidationError
 
 from devteam.artifacts import ALIASES
-from devteam.config import PROMPT_LIMITS
+from devteam.config import MAX_FILE_REMINDERS, PROMPT_LIMITS
 from devteam.events import EventLog
 from devteam.history import fit, short_args
 from devteam.llm import PromptTooLarge, get_llm, invoke_messages
@@ -30,6 +30,11 @@ OUTPUTS_NOTE = (
     "{missing}. Nothing exists until write_artifact saves each exact name. For .json outputs, pass "
     "raw valid JSON with no Markdown fences. Call write_artifact for each missing output now, then "
     "reply with the result block."
+)
+FILES_NOTE = (
+    "You stopped, but these files of your task do not exist yet: {missing}. You still have {rounds} rounds of "
+    "tool calls. Create them now, then finish with the result block. If one is really not needed, leave it out "
+    "and say why in the summary."
 )
 REPAIR_NOTE = (
     "Your reply did not end with a valid result block. Reply again with only the result block: "
@@ -109,10 +114,12 @@ def build_agent(
     task_id: str | None = None,
     stack: str | None = None,
     test_target: str | None = None,
+    expected_files: list[str] | None = None,
 ) -> Callable[..., dict]:
     """Return agent(inputs, workspace, events=None, objective=None)
     -> {"result", "data", "raw", "steps", "tool_calls", "tokens"}. `data` is the agent's own JSON
-    (a review, a diagnosis) when its spec has an `output_key`."""
+    (a review, a diagnosis) when its spec has an `output_key`. `expected_files` are the project files
+    this activation is meant to produce; an agent that stops early is reminded of the missing ones."""
     if spec.kind == "tool":
         raise NotImplementedError(f"{spec.name!r} is a tool node; tool nodes are built in later steps")
     system = system_prompt(spec, shared_rules)
@@ -246,7 +253,16 @@ def build_agent(
             replies = [m.text for m in messages if isinstance(m, AIMessage)]
             return find_json("\n".join(replies), spec.output_key) if spec.output_key else None
 
+        def missing_files() -> list[str]:
+            return [path for path in expected_files or [] if not (workspace.root / path).exists()]
+
         result, raw = final_result(tool_loop(ask(model, set(by_name))))
+        for _ in range(MAX_FILE_REMINDERS):
+            if result.status == "blocked" or steps >= limit or not (absent := missing_files()):
+                break
+            print(f"  [{label}] stopped with {steps}/{limit} rounds used, still missing {absent}; asking it to go on")
+            messages.append(HumanMessage(FILES_NOTE.format(missing=", ".join(absent), rounds=limit - steps)))
+            result, raw = final_result(tool_loop(ask(model, set(by_name))))
         data = structured_output()
         if spec.output_key and data is None and result.status == "done":
             messages.append(HumanMessage(DATA_NOTE.format(key=spec.output_key)))

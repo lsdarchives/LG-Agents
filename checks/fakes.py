@@ -50,7 +50,7 @@ class FakeTeam:
     def names(self) -> list[str]:
         return [name for name, _ in self.calls]
 
-    def build_agent(self, spec, shared_rules, handoff_targets=None, task_id=None, stack=None, test_target=None):
+    def build_agent(self, spec, shared_rules, handoff_targets=None, task_id=None, stack=None, test_target=None, expected_files=None):
         def agent(inputs, workspace, events, objective=None):
             self.calls.append((spec.name, inputs))
             events.emit(
