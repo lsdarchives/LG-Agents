@@ -1,5 +1,7 @@
 """Offline check: the project's dependency file exists before QA installs from it."""
 
+import threading
+
 import pytest
 
 from devteam import qa, team_graph
@@ -20,6 +22,7 @@ def test_created_file_is_what_qa_installs(tmp_path, monkeypatch):
     monkeypatch.setattr(qa, "run_in_project", lambda command, cwd, timeout: commands.append(command) or (0, ""))
     environment = object.__new__(qa._ProjectEnvironment)  # skip __init__: it builds a real venv
     environment.python, environment.workspace, environment.fingerprint = "python", ws.root, None
+    environment.lock = threading.Lock()
     assert environment.install()[0]
     assert commands[0][-2:] == ["-r", str(ws.root / "requirements.txt")]
 
@@ -54,5 +57,5 @@ def test_run_resumed_at_the_builder_gets_the_file(tmp_path, monkeypatch):
     task = {"id": "T1", "title": "Create a note", "stack": "python-fastapi", "status": "in_progress"}
     state = {**initial_team_state("notes API", "resumed"), "task_board": [task], "current_task": "T1"}
     command = team_graph.task_agent_node("backend_dev")(state)
-    assert command.goto == "qa_runner"
+    assert command.goto.node == "qa_runner"
     assert seen == [True]

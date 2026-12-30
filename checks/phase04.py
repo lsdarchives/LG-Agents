@@ -21,12 +21,15 @@ REQUEST = (
 
 
 def passed_boundaries(events: list[dict]) -> list[int]:
-    """Indexes of qa_runner `tests` events where tests and lint were both clean."""
+    """Indexes of qa_runner `tests` events where one task's tests and lint were both clean.
+
+    Events without a task are the whole-project checks before the review."""
     return [
         index
         for index, event in enumerate(events)
         if event["type"] == "tests"
         and event["agent"] == "qa_runner"
+        and event["task"]
         and event["failed"] == 0
         and event["passed"] > 0
         and event.get("lint_issues", 0) == 0
@@ -92,10 +95,10 @@ def main() -> int:
 
     # Every failure was diagnosed by the debugger before a retry.
     for index, event in enumerate(events):
-        if event["type"] == "tests" and event["agent"] == "qa_runner" and index not in boundaries:
-            later = [e for e in events[index + 1 :] if e["type"] == "handoff"]
-            if not later or later[0]["to"] not in {"debugger", "finish"}:
-                problems.append("a failed QA run was not handed to the debugger or finish")
+        if event["type"] == "tests" and event["task"] and index not in boundaries:
+            later = [e for e in events[index + 1 :] if e["type"] == "handoff" and e["task"] == event["task"]]
+            if not later or later[0]["to"] not in {"debugger", "tech_lead"}:  # tech_lead: out of fix loops
+                problems.append("a failed QA run was not handed to the debugger or the Tech Lead")
 
     # The generated project exists: a test file per task and at least one source file.
     root = WORKSPACE_ROOT / run_id

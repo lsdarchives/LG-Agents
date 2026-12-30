@@ -46,7 +46,9 @@ class FakeTeam:
     def build_agent(self, spec, shared_rules, handoff_targets=None, task_id=None, stack=None, test_target=None):
         def agent(inputs, workspace, events, objective=None):
             self.calls.append((spec.name, inputs))
-            events.emit("activate", agent=spec.name, objective=objective or spec.description, reads=list(inputs))
+            events.emit(
+                "activate", agent=spec.name, objective=objective or spec.description, reads=list(inputs), task=task_id
+            )
             reply, handoff = {}, None
             if spec.name == "tech_lead" and handoff_targets:
                 target = self.route(list(handoff_targets)) if self.route else next(iter(handoff_targets))
@@ -61,7 +63,7 @@ class FakeTeam:
                 reply = self.script[spec.name](inputs, workspace, self.names().count(spec.name)) or {}
             data = reply.pop("data", APPROVALS.get(spec.name))
             result = AgentResult(**{"status": "done", "summary": f"{spec.name} ok", **reply})
-            events.emit("result", agent=spec.name, status=result.status, summary=result.summary)
+            events.emit("result", agent=spec.name, status=result.status, summary=result.summary, task=task_id)
             return {"result": result, "data": data, "raw": json.dumps(data) if data else "", "handoff": handoff}
 
         return agent

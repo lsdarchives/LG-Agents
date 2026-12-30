@@ -9,6 +9,7 @@ import threading
 import venv
 from pathlib import Path
 
+from devteam.claims import held_by_others
 from devteam.toolbox import Workspace
 
 COMMAND_TIMEOUT = 120
@@ -16,6 +17,7 @@ MAX_REPORT_CHARS = 5000
 SECRET_NAME = re.compile(r"(API_?KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)", re.IGNORECASE)
 _ENVIRONMENTS: dict[str, "_ProjectEnvironment"] = {}
 _ENVIRONMENTS_LOCK = threading.Lock()
+_STARTER_LOCK = threading.Lock()
 
 
 def task_test_path(task_id: str) -> str:
@@ -24,6 +26,11 @@ def task_test_path(task_id: str) -> str:
     if not slug:
         raise ValueError("task id must contain letters or digits")
     return f"tests/test_{slug}.py"
+
+
+def report_artifact(task_id: str) -> str:
+    """Each task has its own report: parallel tasks would overwrite a shared one."""
+    return f"test_report_{Path(task_test_path(task_id)).stem.removeprefix('test_')}.json"
 
 
 def _fingerprint(workspace: Path) -> tuple[str, list[str]]:
@@ -49,6 +56,17 @@ def ensure_requirements(workspace: Workspace, profile: dict) -> bool:
     return True
 
 
+def ensure_project_files(workspace: Workspace, profile: dict) -> None:
+    """Create the files a project of this stack needs before anyone works on it, if they are missing:
+    requirements.txt and the profile's `starter_files` (e.g. lint settings its framework needs)."""
+    with _STARTER_LOCK:  # parallel tasks start together
+        ensure_requirements(workspace, profile)
+        for path, content in (profile.get("starter_files") or {}).items():
+            target = workspace.resolve(path)
+            if not target.exists():
+                target.write_text(content, encoding="utf-8", newline="\n")
+
+
 class _ProjectEnvironment:
     """A cached temporary venv for one run workspace; project dependencies install once per manifest."""
 
@@ -60,8 +78,13 @@ class _ProjectEnvironment:
         self.fingerprint: str | None = None
         self.workspace = workspace
         self.tools: set[str] = set()
+        self.lock = threading.Lock()  # one pip at a time
 
     def install(self) -> tuple[bool, str]:
+        with self.lock:
+            return self._install()
+
+    def _install(self) -> tuple[bool, str]:
         fingerprint, manifests = _fingerprint(self.workspace)
         if fingerprint == self.fingerprint:
             return True, "Dependencies already installed for this workspace."
@@ -77,13 +100,14 @@ class _ProjectEnvironment:
 
     def ensure_tool(self, package: str) -> tuple[bool, str]:
         """Install one of our own tools (e.g. bandit) on first use."""
-        if package in self.tools:
-            return True, ""
-        command = [str(self.python), "-m", "pip", "install", "--disable-pip-version-check", package]
-        code, output = run_in_project(command, self.workspace)
-        if code == 0:
-            self.tools.add(package)
-        return code == 0, output
+        with self.lock:
+            if package in self.tools:
+                return True, ""
+            command = [str(self.python), "-m", "pip", "install", "--disable-pip-version-check", package]
+            code, output = run_in_project(command, self.workspace)
+            if code == 0:
+                self.tools.add(package)
+            return code == 0, output
 
 
 def project_environment(workspace: Path) -> _ProjectEnvironment:
@@ -139,7 +163,10 @@ def _trim(output: str) -> str:
 
 
 def run_task_checks(workspace: Workspace, task_id: str, test_file: str | None = None) -> dict:
-    """Run ruff autofix, one task's tests (a file, or a folder for the whole suite), then ruff again."""
+    """Run ruff autofix, one task's tests (a file, or a folder for the whole suite), then ruff again.
+
+    Files a parallel task is still writing are left out of the lint: they aren't this task's work.
+    """
     target = test_file or task_test_path(task_id)
     try:
         target_path = workspace.resolve(target)
@@ -159,15 +186,14 @@ def run_task_checks(workspace: Workspace, task_id: str, test_file: str | None = 
                 "output": _trim(f"Dependency installation failed:\n{install_output}"),
             }
 
-        fixer_code, fixer_output = run_in_project(
-            [str(environment.python), "-m", "ruff", "check", "--fix", "."], workspace.root
-        )
+        lint = [str(environment.python), "-m", "ruff", "check", "."]
+        for path in held_by_others(workspace.root, task_id):
+            lint += ["--extend-exclude", path]
+        fixer_code, fixer_output = run_in_project([*lint, "--fix"], workspace.root)
         pytest_code, pytest_output = run_in_project(
             [str(environment.python), "-m", "pytest", "-q", "--tb=short", target], workspace.root
         )
-        lint_code, lint_output = run_in_project(
-            [str(environment.python), "-m", "ruff", "check", "."], workspace.root
-        )
+        lint_code, lint_output = run_in_project(lint, workspace.root)
         passed = _count(r"(\d+) passed", pytest_output)
         failed = _count(r"(\d+) failed", pytest_output) + _count(r"(\d+) error", pytest_output)
         tests_clean = pytest_code == 0 and passed > 0

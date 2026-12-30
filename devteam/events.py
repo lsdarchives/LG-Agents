@@ -5,6 +5,7 @@ stream). The engine only writes events; it never reads them back or depends on a
 """
 
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Annotated, Literal
@@ -33,6 +34,7 @@ class Handoff(_Event):
     from_: str = Field(alias="from")
     to: str
     objective: str
+    task: str | None = None
 
 
 class ToolCall(_Event):
@@ -40,6 +42,7 @@ class ToolCall(_Event):
     agent: str
     tool: str
     arg: str = ""  # short summary of the arguments
+    task: str | None = None
 
 
 class ArtifactWritten(_Event):
@@ -91,6 +94,7 @@ Event = Annotated[
     Field(discriminator="type"),
 ]
 EVENT_ADAPTER = TypeAdapter(Event)
+_WRITE_LOCK = threading.Lock()  # parallel tasks write to one file
 
 
 def _stream(payload: dict) -> None:
@@ -118,7 +122,7 @@ class EventLog:
         now = time.time()
         event = EVENT_ADAPTER.validate_python({"type": type, "t": round(now - self.start, 3), "ts": now, **fields})
         payload = event.model_dump(by_alias=True)
-        with self.path.open("a", encoding="utf-8") as fh:
+        with _WRITE_LOCK, self.path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
         _stream(payload)
         return payload

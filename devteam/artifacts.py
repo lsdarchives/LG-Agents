@@ -19,6 +19,8 @@ from devteam.toolbox.workspace import ARTIFACT_ALIASES
 # A `reads`/`writes` name whose artifact file is named differently.
 ALIASES = ARTIFACT_ALIASES
 
+BOOKKEEPING = {"budget_left", "blocked", "diagnosis", "failure", "fixing_test", "test_fix_used"}
+
 
 def artifact_index(ws: Workspace) -> str:
     """One line per artifact: name, size and its first heading, so the Tech Lead can see progress."""
@@ -58,6 +60,11 @@ def _read(ws: Workspace, name: str) -> str | None:
         return None
 
 
+def visible_task(task: dict) -> dict:
+    """A task as agents see it: without the graph's bookkeeping, which only costs tokens."""
+    return {key: value for key, value in task.items() if key not in BOOKKEEPING}
+
+
 def load_inputs(reads: list[str], state: TeamState, ws: Workspace, extra: dict[str, str] | None = None) -> dict[str, str]:
     """Return {read_name: text} for an agent's `reads`. Unknown/missing reads are left out, and the
     builder shows them as "(not provided)". `extra` (e.g. the Tech Lead's handoff) wins over files."""
@@ -85,15 +92,18 @@ def load_inputs(reads: list[str], state: TeamState, ws: Workspace, extra: dict[s
                 test_files.append(ws.view_file(test_path))
             except ToolError:
                 pass
+    from devteam.qa import report_artifact  # qa imports the toolbox, like this module
+
     profile = stack_profile(current_task.get("stack")) if current_task else None
     computed = {
         "request": state["request"],
-        "task_board": json.dumps(state["task_board"], indent=1) if state["task_board"] else None,
-        "task": json.dumps({**current_task, "id": current_task["id"]}, indent=2) if current_task else None,
+        "task_board": json.dumps([visible_task(t) for t in state["task_board"]], indent=1) if state["task_board"] else None,
+        "task": json.dumps(visible_task(current_task), indent=2) if current_task else None,
         "stack_profile": json.dumps(profile, indent=2) if profile else None,
         "related_files": "\n\n".join(related_files) if related_files else None,
         "test_files": "\n\n".join(test_files) if test_files else None,
-        "diagnosis": state.get("diagnosis") or None,
+        "diagnosis": (current_task or {}).get("diagnosis") or state.get("diagnosis") or None,
+        "test_report": _read(ws, report_artifact(current_task["id"])) if current_task else None,
         "artifact_index": artifact_index(ws),
         "last_agent_result": json.dumps(state["last_result"]) if state["last_result"] else None,
         "budget": f"activations used: {state['activations']} of {MAX_ACTIVATIONS}",

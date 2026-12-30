@@ -2,6 +2,7 @@
 
 import json
 import re
+import threading
 import time
 import uuid
 from functools import cache
@@ -15,6 +16,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
 
 from devteam.config import (
+    MAX_CONCURRENT_REQUESTS,
     MAX_TOOL_CALL_RETRIES,
     MODEL_TIERS,
     PROVIDER,
@@ -128,14 +130,34 @@ def _repair_empty_arguments(exc: Exception, tool_names: set[str]) -> AIMessage |
     return AIMessage(content="", tool_calls=[call])
 
 
+@cache
+def _slots(tier: Tier) -> threading.Semaphore:
+    """Limits requests per model. Without it, parallel tasks use up each other's rate-limit retries."""
+    return threading.Semaphore(MAX_CONCURRENT_REQUESTS)
+
+
+def _suggested_wait(exc: Exception) -> float:
+    """Seconds from the provider's "Please try again in 12.3s" (or "1m5s"), else 0."""
+    match = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", str(exc))
+    return int(match.group(1) or 0) * 60 + float(match.group(2)) + 1 if match else 0
+
+
 def invoke_messages(
     model: Runnable, messages: list[BaseMessage], tier: Tier, tool_names: set[str] | None = None
 ) -> AIMessage:
-    """Invoke any chat model (e.g. one with tools bound) on a message list.
+    """Invoke any chat model (e.g. one with tools bound), a limited number at a time per model."""
+    with _slots(tier):
+        return _invoke_with_retries(model, messages, tier, tool_names or set())
+
+
+def _invoke_with_retries(
+    model: Runnable, messages: list[BaseMessage], tier: Tier, names: set[str]
+) -> AIMessage:
+    """Invoke with the retries each kind of error deserves.
 
     429/503 are retried after RETRY_WAITS. A rejected, malformed tool call is asked for again at
     once, up to MAX_TOOL_CALL_RETRIES times; the two limits are counted separately.
-    `tool_names` are the tools bound to `model`; a call to any other name is treated as text.
+    `names` are the tools bound to `model`; a call to any other name is treated as text.
     """
     request = messages
     attempt = 0  # 429/503 waits used
@@ -144,7 +166,6 @@ def invoke_messages(
         try:
             return model.invoke(request)
         except Exception as exc:
-            names = tool_names or set()
             recovered = _recover_phantom_tool_call(exc, names) or _repair_empty_arguments(exc, names)
             if recovered is not None:
                 return recovered
@@ -174,7 +195,7 @@ def invoke_messages(
                     f"Still rate-limited/overloaded after {len(RETRY_WAITS)} retries. "
                     f"Last error: {exc}"
                 ) from exc
-            wait = RETRY_WAITS[attempt]
+            wait = max(RETRY_WAITS[attempt], round(_suggested_wait(exc)))
             print(f"  [retry] {type(exc).__name__}: waiting {wait}s ({attempt + 1}/{len(RETRY_WAITS)})")
             time.sleep(wait)
             attempt += 1

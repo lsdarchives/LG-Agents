@@ -116,6 +116,7 @@ def build_agent(
     if spec.kind == "tool":
         raise NotImplementedError(f"{spec.name!r} is a tool node; tool nodes are built in later steps")
     system = system_prompt(spec, shared_rules)
+    label = f"{spec.name} {task_id}" if task_id else spec.name  # parallel tasks share the console
 
     def agent(
         inputs: dict[str, str],
@@ -128,7 +129,7 @@ def build_agent(
         plain = get_llm(spec.model_tier)
         model = plain.bind_tools(tools) if tools else plain
         emit = events.emit if events else (lambda *a, **k: None)
-        print(f"[{spec.name}] tier={spec.model_tier} reads={spec.reads} tools={list(by_name)}"
+        print(f"[{label}] tier={spec.model_tier} reads={spec.reads} tools={list(by_name)}"
               + (f" (not built yet: {missing})" if missing else ""))
         emit("activate", agent=spec.name, objective=objective or spec.description, reads=list(inputs), task=task_id)
 
@@ -147,7 +148,7 @@ def build_agent(
                 except PromptTooLarge:
                     if attempt == len(PROMPT_LIMITS):
                         raise
-                    print(f"  [{spec.name}] request too large; shortening it")
+                    print(f"  [{label}] request too large; shortening it")
             tokens += (getattr(reply, "usage_metadata", None) or {}).get("total_tokens", 0)
             messages.append(reply)
             return reply
@@ -181,8 +182,8 @@ def build_agent(
                         out = tool.invoke(call)  # returns a ToolMessage; errors come back as "ERROR: ..."
                     tool_calls.append({"tool": call["name"], "args": call["args"]})
                     first = str(out.content).splitlines()[0] if out.content else ""
-                    print(f"  [{spec.name}] {call['name']}({short_args(call['args'])}) -> {first[:90]}")
-                    emit("tool_call", agent=spec.name, tool=call["name"], arg=short_args(call["args"], 60))
+                    print(f"  [{label}] {call['name']}({short_args(call['args'])}) -> {first[:90]}")
+                    emit("tool_call", agent=spec.name, tool=call["name"], arg=short_args(call["args"], 60), task=task_id)
                     if call["name"] == "write_artifact" and first.startswith("Saved artifact"):
                         emit("artifact_written", agent=spec.name, name=str(call["args"].get("name", "")))
                     if call["name"] == "handoff":
@@ -247,13 +248,13 @@ def build_agent(
             if data is None:
                 result = AgentResult(status="failed", summary=f"Never returned its {spec.output_key!r} JSON.")
         if result.status == "done" and (absent := missing_outputs()):
-            print(f"  [{spec.name}] reported done but did not write {absent}; asking it to write them")
+            print(f"  [{label}] reported done but did not write {absent}; asking it to write them")
             messages.append(HumanMessage(OUTPUTS_NOTE.format(missing=", ".join(absent))))
             limit = steps + 2  # a small extra budget just for writing the missing outputs
             result, raw = final_result(tool_loop(ask(model, set(by_name))))
             if result.status == "done" and (absent := missing_outputs()):
                 result = AgentResult(status="failed", summary=f"Claimed done but never wrote {absent}.")
-        print(f"[{spec.name}] status={result.status} steps={steps} tokens={tokens} "
+        print(f"[{label}] status={result.status} steps={steps} tokens={tokens} "
               f"summary={result.summary[:100]!r}")
         if result.status == "blocked":
             emit("blocked", agent=spec.name, questions=result.questions)

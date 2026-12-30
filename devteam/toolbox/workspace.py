@@ -7,6 +7,8 @@ Design (agent-computer interface): small outputs, line numbers, clear errors ret
 import ast
 import json
 import re
+import threading
+from collections.abc import Callable
 from pathlib import Path
 
 from langchain_core.tools import ToolException
@@ -18,6 +20,7 @@ SKIP_DIRS = {ARTIFACT_DIR, ".git", ".venv", "venv", "node_modules", "__pycache__
 ARTIFACT_NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 ARTIFACT_ALIASES = {"task_board": "tasks.json", "test_report": "test_report.json"}
 NO_OUTPUT = "Command ran successfully with no output."
+_WRITE_LOCK = threading.Lock()  # an edit reads, changes and writes: parallel tasks take turns
 
 
 class ToolError(ToolException):
@@ -33,10 +36,11 @@ def _trim(text: str) -> str:
 class Workspace:
     """One run's project folder. Every path an agent gives is resolved and checked against it."""
 
-    def __init__(self, root: Path | str):
+    def __init__(self, root: Path | str, guard: Callable[[str], None] | None = None):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / ARTIFACT_DIR).mkdir(exist_ok=True)
+        self.guard = guard  # raises ToolError if the current agent may not write a file
 
     # ── path guard ────────────────────────────────────────────────────────────
     def resolve(self, rel: str) -> Path:
@@ -106,6 +110,10 @@ class Workspace:
         return _trim(f"{len(hits)} files contain {pattern!r}:\n" + "\n".join(hits))
 
     # ── write tools ───────────────────────────────────────────────────────────
+    def _check_allowed(self, target: Path) -> None:
+        if self.guard:
+            self.guard(self.rel(target))
+
     @staticmethod
     def _check_python(path: Path, text: str) -> None:
         if path.suffix == ".py":
@@ -121,6 +129,7 @@ class Workspace:
         target = self.resolve(path)
         if target.exists():
             raise ToolError(f"{path!r} already exists; view it and use edit_file to change it")
+        self._check_allowed(target)
         self._check_python(target, content)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8", newline="\n")
@@ -135,8 +144,12 @@ class Workspace:
         target = self.resolve(path)
         if not target.is_file():
             raise ToolError(f"{path!r} does not exist; use create_file")
+        self._check_allowed(target)
+        with _WRITE_LOCK:
+            return self._replace_lines(target, path, int(start_line), int(end_line), new_text)
+
+    def _replace_lines(self, target: Path, path: str, start_line: int, end_line: int, new_text: str) -> str:
         lines = target.read_text(encoding="utf-8").splitlines()
-        start_line, end_line = int(start_line), int(end_line)
         if start_line < 1 or start_line > len(lines) + 1 or end_line < start_line - 1 or end_line > len(lines):
             raise ToolError(f"line range {start_line}-{end_line} is invalid; {path} has {len(lines)} lines")
         replacement = new_text.splitlines()

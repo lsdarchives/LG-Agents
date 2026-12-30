@@ -44,7 +44,8 @@ def test_each_task_goes_to_its_owner(tmp_path, monkeypatch):
     team = FakeTeam(board)
     state, _ = run_team(tmp_path, monkeypatch, team)
     assert state["status"] == "done"
-    assert [name for name in team.names() if name in BUILDERS] == BUILDERS
+    built = [(json.loads(inputs["task"])["owner_role"], name) for name, inputs in team.calls if name in BUILDERS]
+    assert sorted(built) == sorted((owner, owner) for owner in BUILDERS)
 
 
 @pytest.mark.parametrize(("change", "message"), [

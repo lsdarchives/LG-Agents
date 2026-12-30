@@ -18,24 +18,29 @@ from datetime import datetime
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, interrupt
+from langgraph.types import Command, Send, interrupt
 
 from devteam.artifacts import load_inputs, stack_profile, sync_state
 from devteam.builder import build_agent
+from devteam.claims import TaskGuard, claim, release
 from devteam.config import (
     CHECKPOINT_DB,
     MAX_ACTIVATIONS,
     MAX_BLOCKED_CYCLES,
     MAX_FIX_LOOPS,
+    MAX_PARALLEL_BUILDERS,
     MAX_REGRESSION_FIXES,
     MAX_REVIEW_ROUNDS,
+    MAX_TASK_ACTIVATIONS,
+    MIN_TASK_ACTIVATIONS,
     RECURSION_LIMIT,
     RUNS_ROOT,
     WORKSPACE_ROOT,
 )
 from devteam.events import EventLog
 from devteam.qa import (
-    ensure_requirements,
+    ensure_project_files,
+    report_artifact,
     run_task_checks,
     scan_security,
     task_test_path,
@@ -54,7 +59,7 @@ from devteam.review import (
     save_reviewed,
 )
 from devteam.tasks import ADVISORS, BUILDERS, owner_of, validate_task_board
-from devteam.team_state import TeamState, initial_team_state
+from devteam.team_state import TeamState, initial_team_state, merge_tasks
 from devteam.toolbox import Workspace
 
 PLANNING_AGENTS = ["product_manager", "architect", "project_manager"]
@@ -116,8 +121,8 @@ def events_for(run_id: str) -> EventLog:
     return EventLog(RUNS_ROOT / run_id / "events.jsonl")
 
 
-def _handoff(state: TeamState, sender: str, to: str, objective: str) -> None:
-    events_for(state["run_id"]).emit("handoff", **{"from": sender}, to=to, objective=objective)
+def _handoff(state: TeamState, sender: str, to: str, objective: str, task: str | None = None) -> None:
+    events_for(state["run_id"]).emit("handoff", **{"from": sender}, to=to, objective=objective, task=task)
 
 
 def _stop(state: TeamState, sender: str, reason: str, **update) -> Command:
@@ -307,70 +312,133 @@ def _task_for_state(state: TeamState) -> dict | None:
     )
 
 
-def select_task(state: TeamState) -> Command:
-    """Select the first dependency-ready task or finish the approved implementation run."""
+# ── one branch per task ─────────────────────────────────────────────────────
+# select_task starts up to MAX_PARALLEL_BUILDERS tasks with Send. Each branch works on its own copy of
+# the state, and everything that belongs to one task is stored on that task, so branches can't
+# overwrite each other. A branch always ends in select_task, the only place that starts tasks or
+# ends the build.
+
+
+def _branch(state: TeamState, task_id: str, update: dict) -> dict:
+    """The copy of the state that a task's next node receives."""
+    return {
+        **state,
+        "current_task": task_id,
+        "task_board": merge_tasks(state["task_board"], update.get("task_board")),
+        "activations": state["activations"] + update.get("activations", 0),
+    }
+
+
+def _budget_left(state: TeamState, task: dict) -> int:
+    return task.get("budget_left", MAX_ACTIVATIONS - state["activations"])
+
+
+def _continue(state: TeamState, task: dict, node: str, update: dict, **changes) -> Command:
+    """Send a task to its next node within its own branch."""
+    changes = {"budget_left": _budget_left(state, task) - 1, **changes}
+    update = {**update, "task_board": [{"id": task["id"], **changes}]}
+    return Command(goto=Send(node, _branch(state, task["id"], update)), update=update)
+
+
+def _end_branch(state: TeamState, task: dict, update: dict, **changes) -> Command:
+    """Finish a task's branch: free its files and unused budget, then let select_task decide."""
+    release(workspace_for(state["run_id"]).root, task["id"])
+    return Command(
+        goto="select_task", update={**update, "task_board": [{"id": task["id"], "budget_left": 0, **changes}]}
+    )
+
+
+def _fail_task(state: TeamState, task: dict, sender: str, reason: str, update: dict, **changes) -> Command:
+    _handoff(state, sender, "tech_lead", f"{task['id']} failed: {reason}", task["id"])
+    return _end_branch(state, task, update, status="failed", failure=reason, **changes)
+
+
+def _tasks_to_start(state: TeamState, active: list[dict]) -> list[dict]:
+    """Ready tasks that can run now: a free slot, no shared files, and enough activations reserved."""
+    tasks = state["task_board"]
+    done = {task["id"] for task in tasks if task.get("status") == "done"}
+    ready = [t for t in tasks if t.get("status", "todo") == "todo" and set(t.get("depends_on", [])) <= done]
+    available = MAX_ACTIVATIONS - state["activations"] - sum(_budget_left(state, task) for task in active)
+    busy = {path for task in active for path in task.get("files", [])}
+    chosen: list[dict] = []
+    for task in ready:
+        # A fix must pass the whole suite, and a task without a file list could touch anything.
+        alone = task.get("kind") == "fix" or not task.get("files")
+        running = len(active) + len(chosen)
+        budget = min(MAX_TASK_ACTIVATIONS, available)
+        if running >= MAX_PARALLEL_BUILDERS or budget < MIN_TASK_ACTIVATIONS:
+            break
+        if (alone and running) or busy & set(task.get("files", [])):
+            continue
+        chosen.append({**task, "budget_left": budget})
+        if alone:
+            break
+        available -= budget
+        busy |= set(task["files"])
+    return chosen
+
+
+def select_task(state: TeamState) -> dict | Command:
+    """Start every task that can run now; when none is left, move on to the whole-project checks."""
     tasks = state["task_board"]
     if not state.get("plan_approved"):
         reason = "Implementation cannot start before the human approves the plan."
         return Command(goto="finish", update={"status": "partial", "reason": reason})
 
-    done_ids = {task["id"] for task in tasks if task.get("status") == "done"}
-    selected = next(
-        (
-            task
-            for task in tasks
-            if task.get("status", "todo") == "todo"
-            and set(task.get("depends_on", [])) <= done_ids
-        ),
-        None,
-    )
-    if selected is None:
-        if tasks and all(task.get("status") == "done" for task in tasks):
-            reason = f"All {len(tasks)} approved tasks passed their quality checks."
-            _handoff(state, "tech_lead", "qa_runner", "Run the whole test suite and lint together")
-            return Command(goto="full_checks", update={"status": "running", "reason": reason})
-        failed = [task["id"] for task in tasks if task.get("status") == "failed"]
-        reason = (
-            f"Implementation stopped because tasks failed: {', '.join(failed)}."
-            if failed
-            else "Implementation stopped because no unfinished task has satisfied dependencies."
+    active = [task for task in tasks if task.get("status") == "in_progress"]
+    failed = [task for task in tasks if task.get("status") == "failed"]
+    alone = any(task.get("kind") == "fix" or not task.get("files") for task in active)
+    starting = [] if failed or alone else _tasks_to_start(state, active)
+    if starting:
+        return _start_tasks(state, starting)
+    if active:
+        return {}  # the running branches come back here when they end
+    if failed:
+        reason = "; ".join(f"{task['id']}: {task.get('failure', 'failed')}" for task in failed)
+        return _stop(state, "tech_lead", f"Implementation stopped because tasks failed. {reason}")
+    if tasks and all(task.get("status") == "done" for task in tasks):
+        reason = f"All {len(tasks)} approved tasks passed their quality checks."
+        _handoff(state, "tech_lead", "qa_runner", "Run the whole test suite and lint together")
+        return Command(goto="full_checks", update={"status": "running", "reason": reason})
+    if MAX_ACTIVATIONS - state["activations"] < MIN_TASK_ACTIVATIONS:
+        return _stop(state, "tech_lead", f"maximum of {MAX_ACTIVATIONS} agent activations reached")
+    return _stop(state, "tech_lead", "Implementation stopped because no unfinished task has satisfied dependencies.")
+
+
+def _start_tasks(state: TeamState, starting: list[dict]) -> Command:
+    """Open one branch per task."""
+    updates, first_nodes = [], {}
+    for task in starting:
+        stack = task.get("stack") or (stack_profile() or {}).get("name")
+        profile = stack_profile(stack)
+        if not profile or profile.get("language") != "python":
+            failure = f"only Python stacks can be built without Docker; it uses {stack!r}"
+            updates.append({"id": task["id"], "status": "failed", "budget_left": 0, "failure": failure})
+            continue
+        is_fix = task.get("kind") == "fix"
+        test_file = task["test_file"] if is_fix else task_test_path(task["id"])
+        updates.append(
+            {
+                "id": task["id"],
+                "stack": stack,
+                "test_file": test_file,
+                "fix_loops": int(task.get("fix_loops", 0)),
+                "budget_left": task["budget_left"],
+                "status": "in_progress",
+            }
         )
-        return Command(goto="finish", update={"status": "partial", "reason": reason})
-
-    stack = selected.get("stack") or (stack_profile() or {}).get("name")
-    profile = stack_profile(stack)
-    if not profile or profile.get("language") != "python":
-        reason = f"Step 16 supports Python tasks only; {selected['id']} uses {stack or 'an unknown stack'}."
-        failed = {"id": selected["id"], "status": "failed"}
-        return Command(goto="finish", update={"task_board": [failed], "status": "partial", "reason": reason})
-
-    is_fix = selected.get("kind") == "fix"
-    test_file = selected["test_file"] if is_fix else task_test_path(selected["id"])
-    update_task = {
-        **selected,
-        "stack": stack,
-        "test_file": test_file,
-        "fix_loops": int(selected.get("fix_loops", 0)),
-        "status": "in_progress",
-    }
-    # A fix has its tests already: it starts at the owner, with the problems as its diagnosis.
-    first = owner_of(selected) if is_fix else "test_engineer"
-    objective = (
-        f"{selected['title']} ({selected['id']})"
-        if is_fix
-        else f"Write task-scoped pytest coverage for {selected['id']}: {selected['title']}"
-    )
-    _handoff(state, "tech_lead", first, objective)
-    return Command(
-        goto=first,
-        update={
-            "task_board": [update_task],
-            "current_task": selected["id"],
-            "diagnosis": selected.get("diagnosis", ""),
-            "status": "running",
-            "reason": objective,
-        },
-    )
+        # A fix has its tests already: it starts at the owner, with the problems as its diagnosis.
+        first_nodes[task["id"]] = owner_of(task) if is_fix else "test_engineer"
+        objective = (
+            f"{task['title']} ({task['id']})"
+            if is_fix
+            else f"Write task-scoped pytest coverage for {task['id']}: {task['title']}"
+        )
+        _handoff(state, "tech_lead", first_nodes[task["id"]], objective, task["id"])
+        claim(workspace_for(state["run_id"]).root, task["id"], [*task.get("files", []), test_file])
+    update = {"task_board": updates, "status": "running", "reason": f"Building {', '.join(first_nodes) or 'nothing'}"}
+    branches = [Send(node, _branch(state, task_id, update)) for task_id, node in first_nodes.items()]
+    return Command(goto=branches or "select_task", update=update)
 
 
 def _after_task_agent(name: str, task: dict, data: dict | None) -> tuple[str, str, dict]:
@@ -393,64 +461,49 @@ def task_agent_node(name: str):
     registry = load_registry()
     spec = registry.get(name)
 
-    def node(state: TeamState) -> dict | Command:
-        if state["activations"] >= MAX_ACTIVATIONS:
-            return Command(
-                goto="finish",
-                update={"status": "partial", "reason": f"maximum of {MAX_ACTIVATIONS} agent activations reached"},
-            )
+    def node(state: TeamState) -> Command:
         task = _task_for_state(state)
         if not task:
-            reason = f"{name} was activated without a current task."
-            return Command(goto="finish", update={"status": "partial", "reason": reason})
+            return _stop(state, name, f"{name} was activated without a current task.")
+        if _budget_left(state, task) <= 0:
+            return _fail_task(state, task, name, "it used all the agent activations reserved for it", {})
 
-        ws = workspace_for(state["run_id"])
+        project = workspace_for(state["run_id"])
         # Here rather than in select_task: a resumed run can restart at any task agent, and
-        # backend_dev's run_tests tool installs dependencies before qa_runner does.
-        ensure_requirements(ws, stack_profile(task.get("stack")) or {})
+        # a builder's run_tests tool installs dependencies before qa_runner does.
+        ensure_project_files(project, stack_profile(task.get("stack")) or {})
+        root = project.root
+        claim(root, task["id"], [*task.get("files", []), task.get("test_file") or task_test_path(task["id"])])
+        ws = Workspace(root, guard=TaskGuard(root, task, name))
         agent = build_agent(
             spec, registry.shared_rules, task_id=task["id"], stack=task.get("stack"), test_target=task.get("test_file")
         )
-        objective = f"{name} for {task['id']}: {task['title']}"
         output = agent(
             load_inputs(spec.reads, state, ws),
             ws,
             events_for(state["run_id"]),
-            objective=objective,
+            objective=f"{name} for {task['id']}: {task['title']}",
         )
-        result = output["result"]
-        summary = result.summary
+        result, data = output["result"], output.get("data")
         update = {
-            "last_result": {"agent": name, **result.model_dump(), "raw": output.get("raw", "")},
+            "last_result": {"agent": name, **result.model_dump()},
             "activations": 1,
-            "messages": [AIMessage(content=f"{result.status}: {summary}", name=name)],
+            "messages": [AIMessage(content=f"{result.status}: {result.summary}", name=name)],
         }
-        if name == "debugger":
-            data = output.get("data")
-            update["diagnosis"] = json.dumps(data, indent=2) if data else output.get("raw", "")
-        if result.status == "blocked" and state.get("blocked_cycles", 0) < MAX_BLOCKED_CYCLES:
-            events_for(state["run_id"]).emit(
-                "handoff", **{"from": name}, to="tech_lead", objective=f"Answer questions about {task['id']}: {summary}"
-            )
-            return Command(goto="answer_questions", update=update)
-        if result.status != "done":
-            reason = f"{name} {result.status} on {task['id']}: {summary}"
-            events_for(state["run_id"]).emit(
-                "handoff", **{"from": name}, to="finish", objective=f"Stop implementation: {reason}"
-            )
-            update.update(status="partial", reason=reason, task_board=[{"id": task["id"], "status": "failed"}])
-            return Command(goto="finish", update=update)
+        if result.status == "blocked" and len(task.get("answers", [])) < MAX_BLOCKED_CYCLES:
+            _handoff(state, name, "tech_lead", f"Answer questions about {task['id']}: {result.summary}", task["id"])
+            waiting = {"agent": name, "questions": result.questions or [result.summary]}
+            return _continue(state, task, "answer_questions", update, blocked=waiting)
+        # A builder that gives up still gets real test results and a diagnosis: those decide, not its opinion.
+        gave_up = result.status == "failed" and name not in {"test_engineer", "debugger"}
+        if result.status != "done" and not gave_up:
+            return _fail_task(state, task, name, f"{name} {result.status}: {result.summary}", update)
 
-        next_node, handoff_objective, changes = _after_task_agent(name, task, output.get("data"))
-        if changes:
-            update["task_board"] = [{"id": task["id"], **changes}]
-        events_for(state["run_id"]).emit(
-            "handoff",
-            **{"from": name},
-            to=next_node,
-            objective=handoff_objective,
-        )
-        return Command(goto=next_node, update=update)
+        next_node, objective, changes = _after_task_agent(name, task, data)
+        if name == "debugger":
+            changes["diagnosis"] = json.dumps(data, indent=2) if data else output.get("raw", "")
+        _handoff(state, name, next_node, objective, task["id"])
+        return _continue(state, task, next_node, update, **changes)
 
     node.__name__ = name
     return node
@@ -458,123 +511,79 @@ def task_agent_node(name: str):
 
 def answer_questions(state: TeamState) -> Command:
     """The Tech Lead answers a blocked agent from the PRD and design, and the agent tries again."""
-    if state["activations"] >= MAX_ACTIVATIONS:
-        reason = f"maximum of {MAX_ACTIVATIONS} agent activations reached"
-        return Command(goto="finish", update={"status": "partial", "reason": reason})
     task = _task_for_state(state)
-    blocked = state["last_result"]
-    questions = blocked.get("questions") or [blocked.get("summary", "")]
+    if not task or not task.get("blocked"):
+        return _stop(state, "tech_lead", "answer_questions was activated without a blocked task.")
+    agent, questions = task["blocked"]["agent"], task["blocked"]["questions"]
+    if _budget_left(state, task) <= 0:
+        return _fail_task(state, task, agent, "it used all the agent activations reserved for it", {})
     registry = load_registry()
     # Same agent and prompt, but it answers in text here, so it gets no handoff tool.
     spec = registry.get("tech_lead").model_copy(
         update={"tools": [], "reads": ["questions", "request", "prd", "design", "task"]}
     )
     ws = workspace_for(state["run_id"])
-    log = events_for(state["run_id"])
     asked = "\n".join(f"- {question}" for question in questions)
-    output = build_agent(spec, registry.shared_rules)(
-        load_inputs(spec.reads, state, ws, extra={"questions": f"{blocked['agent']} is blocked:\n{asked}"}),
+    output = build_agent(spec, registry.shared_rules, task_id=task["id"])(
+        load_inputs(spec.reads, state, ws, extra={"questions": f"{agent} is blocked:\n{asked}"}),
         ws,
-        log,
-        objective=f"Answer {blocked['agent']}'s questions about {task['id']}",
+        events_for(state["run_id"]),
+        objective=f"Answer {agent}'s questions about {task['id']}",
     )
     result = output["result"]
     update = {
         "activations": 1,
-        "blocked_cycles": state.get("blocked_cycles", 0) + 1,
+        "blocked_cycles": 1,
         "messages": [AIMessage(content=f"{result.status}: {result.summary}", name="tech_lead")],
     }
     if result.status != "done":
-        reason = f"{blocked['agent']} blocked on {task['id']} and the Tech Lead could not answer: {result.summary}"
-        log.emit("handoff", **{"from": "tech_lead"}, to="finish", objective=reason)
-        update.update(status="partial", reason=reason, task_board=[{"id": task["id"], "status": "failed"}])
-        return Command(goto="finish", update=update)
+        reason = f"{agent} was blocked and the Tech Lead could not answer: {result.summary}"
+        return _fail_task(state, task, "tech_lead", reason, update)
     answers = [*task.get("answers", []), f"Q: {'; '.join(questions)}\nA: {result.summary}"]
-    update["task_board"] = [{"id": task["id"], "answers": answers}]
-    log.emit(
-        "handoff", **{"from": "tech_lead"}, to=blocked["agent"], objective=f"Continue {task['id']}: {result.summary}"
-    )
-    return Command(goto=blocked["agent"], update=update)
+    _handoff(state, "tech_lead", agent, f"Continue {task['id']}: {result.summary}", task["id"])
+    return _continue(state, task, agent, update, answers=answers, blocked=None)
 
 
 def qa_runner_node(state: TeamState) -> Command:
-    """Run one task's tests and lint, then advance or request a bounded fix cycle."""
-    if state["activations"] >= MAX_ACTIVATIONS:
-        return Command(
-            goto="finish",
-            update={"status": "partial", "reason": f"maximum of {MAX_ACTIVATIONS} agent activations reached"},
-        )
+    """Run one task's tests and lint, then end its branch or request a bounded fix cycle."""
     task = _task_for_state(state)
     if not task:
-        reason = "qa_runner was activated without a current task."
-        return Command(goto="finish", update={"status": "partial", "reason": reason})
+        return _stop(state, "qa_runner", "qa_runner was activated without a current task.")
+    if _budget_left(state, task) <= 0:
+        return _fail_task(state, task, "qa_runner", "it used all the agent activations reserved for it", {})
 
+    task_id = task["id"]
     ws = workspace_for(state["run_id"])
-    report = run_task_checks(ws, task["id"], task.get("test_file"))
-    ws.write_artifact("test_report.json", json.dumps(report, indent=2, ensure_ascii=False))
+    ensure_project_files(ws, stack_profile(task.get("stack")) or {})
+    report = run_task_checks(ws, task_id, task.get("test_file"))
+    ws.write_artifact(report_artifact(task_id), json.dumps(report, indent=2, ensure_ascii=False))
     log = events_for(state["run_id"])
-    log.emit("artifact_written", agent="qa_runner", name="test_report.json")
-    log.emit(
-        "tests",
-        agent="qa_runner",
-        passed=report["passed"],
-        failed=report["failed"],
-        lint_issues=report["lint_issues"],
-        task=task["id"],
-    )
-    checks_passed = report["tests_clean"] and report["lint_clean"]
+    log.emit("artifact_written", agent="qa_runner", name=report_artifact(task_id))
+    counts = {key: report[key] for key in ("passed", "failed", "lint_issues")}
+    log.emit("tests", agent="qa_runner", task=task_id, **counts)
+    clean = report["tests_clean"] and report["lint_clean"]
     summary = (
-        f"{task['id']} quality checks passed ({report['passed']} tests)."
-        if checks_passed
-        else f"{task['id']} quality checks failed ({report['failed']} test failures, {report['lint_issues']} lint issues)."
+        f"{task_id} quality checks passed ({report['passed']} tests)."
+        if clean
+        else f"{task_id} quality checks failed ({report['failed']} test failures, {report['lint_issues']} lint issues)."
     )
-    update: dict = {
-        "last_result": {
-            "agent": "qa_runner",
-            "status": "done" if checks_passed else "failed",
-            "summary": summary,
-            "report": report,
-        },
+    log.emit("result", agent="qa_runner", status="done" if clean else "failed", summary=summary, task=task_id)
+    update = {
+        "last_result": {"agent": "qa_runner", "status": "done" if clean else "failed", "summary": summary},
         "activations": 1,
         "messages": [AIMessage(content=summary, name="qa_runner")],
+        "reason": summary,
     }
-    if checks_passed:
-        log.emit("result", agent="qa_runner", status="done", summary=summary, task=task["id"])
-        log.emit(
-            "handoff",
-            **{"from": "qa_runner"},
-            to="tech_lead",
-            objective=f"{task['id']} passed; select the next dependency-ready task",
-        )
-        update.update(
-            task_board=[{"id": task["id"], "status": "done"}],
-            current_task=None,
-            diagnosis="",
-            reason=summary,
-        )
-        return Command(goto="select_task", update=update)
+    if clean:
+        _handoff(state, "qa_runner", "tech_lead", f"{task_id} passed; select the next ready task", task_id)
+        return _end_branch(state, task, update, status="done", diagnosis="")
 
     fix_loops = int(task.get("fix_loops", 0))
     if fix_loops >= MAX_FIX_LOOPS:
-        reason = f"{task['id']} still fails after {MAX_FIX_LOOPS} debugger fix loops."
-        log.emit("result", agent="qa_runner", status="failed", summary=reason, task=task["id"])
-        log.emit("handoff", **{"from": "qa_runner"}, to="finish", objective=reason)
-        update.update(
-            task_board=[{"id": task["id"], "status": "failed", "fix_loops": fix_loops}],
-            status="partial",
-            reason=reason,
-        )
-        return Command(goto="finish", update=update)
-
-    objective = f"Diagnose the failing tests or lint for {task['id']} and identify the code owner"
-    log.emit("result", agent="qa_runner", status="failed", summary=summary, task=task["id"])
-    log.emit("handoff", **{"from": "qa_runner"}, to="debugger", objective=objective)
-    update.update(
-        task_board=[{"id": task["id"], "fix_loops": fix_loops + 1}],
-        diagnosis="",
-        reason=summary,
-    )
-    return Command(goto="debugger", update=update)
+        reason = f"it still fails after {MAX_FIX_LOOPS} debugger fix loops"
+        return _fail_task(state, task, "qa_runner", reason, update)
+    _handoff(state, "qa_runner", "debugger", f"Diagnose the failing tests or lint for {task_id}", task_id)
+    return _continue(state, task, "debugger", update, fix_loops=fix_loops + 1, diagnosis="")
 
 
 def full_checks(state: TeamState) -> Command:

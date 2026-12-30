@@ -21,10 +21,13 @@ class Task(TypedDict, total=False):
     test_file: str
     status: Literal["todo", "in_progress", "done", "failed"]
     fix_loops: int
+    budget_left: int  # activations this task may still use
+    failure: str  # why the task failed
+    blocked: dict  # the agent that is waiting for answers, and its questions
     test_fix_used: bool  # the debugger may blame the test once per task
     fixing_test: bool  # the test_engineer is correcting the test, not writing it
     kind: Literal["build", "fix"]  # a fix task starts at its owner and must pass the whole suite
-    diagnosis: str  # what a fix task has to repair
+    diagnosis: str  # what is wrong, from the debugger or the review
     answers: list[str]  # Tech Lead answers to questions from blocked agents
     _delete: bool  # internal reducer marker used when a human removes a task from the plan
 
@@ -46,23 +49,28 @@ def merge_tasks(old: list[Task] | None, new: list[Task] | None) -> list[Task]:
     return list(merged.values())
 
 
+def latest(old, new):
+    """Reducer: the last write wins. Parallel tasks may both report a result in the same step."""
+    return new
+
+
 class TeamState(TypedDict):
     request: str
     run_id: str
     messages: Annotated[list, add_messages]  # audit log of agent results (not shared context)
     artifacts: Annotated[dict[str, str], merge_dicts]  # artifact name -> path in the workspace
     task_board: Annotated[list[Task], merge_tasks]
-    current_task: str | None
+    current_task: str | None  # set only in the copy of the state that a task's branch receives
     diagnosis: str
     handoff: dict | None  # objective, inputs, output and boundaries for the current assignment
-    last_result: dict  # last agent's result block + its name
+    last_result: Annotated[dict, latest]  # last agent's result block + its name
     activations: Annotated[int, operator.add]  # each node returns 1; the reducer sums
     review_rounds: int
     reviews: Annotated[dict[str, dict], merge_dicts]  # reviewer -> its latest JSON verdict
-    blocked_cycles: int  # blocked -> answered cycles used in this run
-    status: Literal["running", "awaiting_approval", "done", "partial", "failed"]
+    blocked_cycles: Annotated[int, operator.add]  # blocked -> answered cycles used in this run
+    status: Annotated[Literal["running", "awaiting_approval", "done", "partial", "failed"], latest]
     plan_approved: bool
-    reason: str
+    reason: Annotated[str, latest]
 
 
 def initial_team_state(request: str, run_id: str) -> TeamState:

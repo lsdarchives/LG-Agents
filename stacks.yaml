@@ -14,6 +14,7 @@
 #   scaffold            files every project of this stack must have
 #   dependencies        packages the first requirements.txt starts with (enough to import the app and
 #                       run its tests; pytest and ruff are always installed)
+#   starter_files       other files the project starts with: path -> content
 #   install / test / lint / format / build / run / smoke   shell commands (run in the component dir)
 #   test_framework      what test_engineer writes tests in
 #   conventions         injected into builder + reviewer prompts for components of this stack
@@ -29,6 +30,14 @@ stacks:
     docker_image: python:3.13-slim
     scaffold: [requirements.txt, app/main.py, tests/]
     dependencies: [fastapi, httpx]  # httpx: needed by TestClient
+    starter_files:
+      ruff.toml: |
+        # FastAPI declares dependencies and parameters as calls in argument defaults, which B008 flags.
+        [lint.flake8-bugbear]
+        extend-immutable-calls = [
+          "fastapi.Depends", "fastapi.Security", "fastapi.Query", "fastapi.Path", "fastapi.Body",
+          "fastapi.Header", "fastapi.Cookie", "fastapi.Form", "fastapi.File",
+        ]
     install: pip install -r requirements.txt
     test: pytest -q --tb=short
     lint: ruff check .
