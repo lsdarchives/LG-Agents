@@ -15,6 +15,9 @@ let scene = null;
 let cursor = -1;
 let playbackToken = 0;
 let speed = 1;
+let runId = null; // known for saved and live runs from the local server; null for an opened file
+let openDesk = null;
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 function roomFor(agent) {
   if (["tech_lead", "product_manager", "project_manager"].includes(agent)) return "leadership";
@@ -112,9 +115,10 @@ class OfficeScene extends Phaser.Scene {
       const column = memberCount % columns;
       const row = Math.floor(memberCount / columns);
       const x = room.x + 22 + column * 88;
-      const y = room.y + 82 + row * 78;
+      const y = room.y + 78 + row * 104;
       const tint = this.colorFor(name);
-      this.add.rectangle(x + 28, y + 14, 58, 26, 0x111a24, 0.9).setStrokeStyle(1, 0x65758a, 0.7);
+      const desk = this.add.rectangle(x + 28, y + 14, 58, 26, 0x111a24, 0.9).setStrokeStyle(1, 0x65758a, 0.7);
+      const monitor = this.add.rectangle(x + 28, y + 12, 24, 13, 0x2a394c).setStrokeStyle(1, 0x65758a, 0.8);
       this.add.rectangle(x + 28, y + 27, 7, 16, 0x5b6878, 0.85);
       this.blockedCells.add(this.cellKey(x + 28, y + 14));
       const avatar = this.add.container(x + 28, y + 51, [
@@ -123,10 +127,12 @@ class OfficeScene extends Phaser.Scene {
         this.add.circle(0, -8, 8, 0xf0c7a6).setStrokeStyle(1, 0x543d35, 0.8),
         this.add.text(0, 27, name.replaceAll("_", " "), {
           fontFamily: "Segoe UI, sans-serif", fontSize: "10px", color: "#edf3fa", align: "center",
-          backgroundColor: "#17212c", padding: { x: 3, y: 2 },
+          backgroundColor: "#17212c", padding: { x: 3, y: 2 }, wordWrap: { width: 80 },
         }).setOrigin(0.5, 0),
       ]);
-      const actor = { name, roomKey, home: { x: x + 28, y: y + 51 }, avatar, bubble: null };
+      // A click area over desk and avatar: the desk alone is a small target.
+      this.add.zone(x + 28, y + 36, 74, 74).setInteractive({ useHandCursor: true }).on("pointerdown", () => showDesk(name));
+      const actor = { name, roomKey, home: { x: x + 28, y: y + 51 }, avatar, desk, monitor, bubble: null, typing: null };
       this.actors.set(name, actor);
     }
   }
@@ -178,6 +184,11 @@ class OfficeScene extends Phaser.Scene {
     return [start, ...cells.slice(1, -1), end];
   }
 
+  /** Beside the host's desk, so that both stay visible. */
+  visitSpot(host) {
+    return { x: host.home.x + 30, y: host.home.y + 6 };
+  }
+
   async move(actor, destination, animate) {
     if (!actor) return;
     if (!animate) {
@@ -221,8 +232,76 @@ class OfficeScene extends Phaser.Scene {
       this.add.line(0, -1, 6, 8, 13, 13, 0x501f2a, 1.5),
       this.add.text(0, -1, "!", { fontSize: "12px", color: "#fff2dc", fontStyle: "bold" }).setOrigin(0.5),
     ]).setDepth(15);
-    this.tweens.add({ targets: bug, angle: { from: -10, to: 10 }, duration: 170, yoyo: true, repeat: 7 });
+    if (!reducedMotion) this.tweens.add({ targets: bug, angle: { from: -10, to: 10 }, duration: 170, yoyo: true, repeat: 7 });
     this.time.delayedCall(3000, () => bug.destroy());
+  }
+
+  /** Light up the desks of everyone who is working right now; parallel builders glow together. */
+  showWorking(names) {
+    for (const actor of this.actors.values()) {
+      const busy = names.includes(actor.name);
+      if (busy === Boolean(actor.typing)) continue;
+      if (busy) {
+        actor.monitor.setFillStyle(0x8ed9c6);
+        actor.desk.setStrokeStyle(2, 0x8ed9c6, 1);
+        actor.typing = reducedMotion
+          ? { stop() {} }
+          : this.tweens.add({ targets: actor.monitor, alpha: { from: 1, to: 0.45 }, duration: 260, yoyo: true, repeat: -1 });
+      } else {
+        actor.typing.stop();
+        actor.typing = null;
+        actor.monitor.setFillStyle(0x2a394c).setAlpha(1);
+        actor.desk.setStrokeStyle(1, 0x65758a, 0.7);
+      }
+    }
+  }
+
+  /** A symbol that rises from an agent and fades. */
+  popSymbol(agentName, symbol, color) {
+    const actor = this.actors.get(agentName) || this.actors.get("tech_lead");
+    if (!actor) return;
+    const label = this.add.text(actor.avatar.x + 20, actor.avatar.y - 14, symbol, {
+      fontFamily: "Segoe UI, sans-serif", fontSize: "20px", color, fontStyle: "bold", stroke: "#111722", strokeThickness: 4,
+    }).setOrigin(0.5).setDepth(25);
+    this.tweens.add({ targets: label, y: label.y - (reducedMotion ? 0 : 34), alpha: 0, duration: 1500, onComplete: () => label.destroy() });
+  }
+
+  /** A sheet of paper travels from the author's desk to the planning room's board. */
+  sendPaper(agentName) {
+    const actor = this.actors.get(agentName);
+    if (!actor) return;
+    const paper = this.add.rectangle(actor.home.x, actor.home.y - 38, 13, 17, 0xf1f4e9).setStrokeStyle(1, 0x778975).setDepth(18);
+    const board = { x: ROOMS.planning.x + ROOMS.planning.w - 34, y: ROOMS.planning.y + 25 };
+    this.tweens.add({ targets: paper, ...board, duration: reducedMotion ? 1 : 900, ease: "Sine.easeInOut", onComplete: () => paper.destroy() });
+  }
+
+  jump(agentName) {
+    const actor = this.actors.get(agentName);
+    if (!actor || reducedMotion || this.motions.has(actor.name)) return;
+    this.tweens.add({
+      targets: actor.avatar, y: actor.avatar.y - 9, duration: 120, yoyo: true,
+      onComplete: () => { if (!this.motions.has(actor.name)) actor.avatar.setPosition(actor.home.x, actor.home.y); },
+    });
+  }
+
+  celebrate(success) {
+    for (const actor of this.actors.values()) this.popSymbol(actor.name, success ? "★" : "…", success ? "#ffd479" : "#aab6c7");
+  }
+
+  /** One visual per event type; handoffs are the walks in applyEvent. */
+  animateEvent(event) {
+    if (event.type === "activate") this.jump(event.agent);
+    else if (event.type === "tool_call") this.popSymbol(event.agent, "⌨", "#c9d6e6");
+    else if (event.type === "artifact_written") this.sendPaper(event.agent);
+    else if (event.type === "tests") {
+      if (event.failed > 0 || event.lint_issues > 0) this.showBug();
+      else this.popSymbol(event.agent, "✓", "#7fe0b4");
+    } else if (event.type === "blocked") this.popSymbol(event.agent, "?", "#ffd479");
+    else if (event.type === "result") {
+      const done = event.status === "done";
+      this.popSymbol(event.agent, done ? "✓" : event.status === "blocked" ? "?" : "✗", done ? "#7fe0b4" : "#ff9a9f");
+    } else if (event.type === "approval") this.popSymbol("tech_lead", { requested: "✋", approved: "✓", rejected: "✗" }[event.status], "#ffd479");
+    else if (event.type === "finish") this.celebrate(event.status === "done");
   }
 
   cancelMotion(actor) {
@@ -234,8 +313,10 @@ class OfficeScene extends Phaser.Scene {
     this.motions.delete(actor.name);
   }
 
-  clearBubbles() {
+  /** Remove bubbles, except those of agents in `keep` (others who are still working). */
+  clearBubbles(keep = []) {
     for (const actor of this.actors.values()) {
+      if (keep.includes(actor.name)) continue;
       if (actor.bubble) actor.bubble.destroy();
       actor.bubble = null;
     }
@@ -257,38 +338,44 @@ class OfficeScene extends Phaser.Scene {
     const tail = thought
       ? this.add.circle(0, height / 2 + 7, 4, 0xe4d6b6)
       : this.add.triangle(0, height / 2 + 5, -6, -5, 6, -5, 0, 6, 0xf1f4e9);
-    actor.bubble = this.add.container(actor.avatar.x, actor.avatar.y - 54, [bg, tail, label]).setDepth(20);
+    const x = Phaser.Math.Clamp(actor.avatar.x, width / 2 + 6, WORLD.width - width / 2 - 6); // keep it inside the scene
+    tail.x += actor.avatar.x - x;
+    actor.bubble = this.add.container(x, actor.avatar.y - 54, [bg, tail, label]).setDepth(20);
   }
 
-  async applyEvent(event, animate) {
-    this.clearBubbles();
+  async applyEvent(event, animate, working = []) {
+    const speaker = event.agent || event.from || "tech_lead";
+    this.clearBubbles(working.filter((name) => name !== speaker));
+    this.showWorking(working);
+    if (animate) this.animateEvent(event);
+    animate = animate && !reducedMotion;
     if (event.type === "handoff") {
       const lead = this.actors.get(event.from || "tech_lead");
       const target = this.actors.get(event.to);
       if (lead && target) {
         const debuggerVisit = event.to === "debugger";
-        await this.move(debuggerVisit ? target : lead, debuggerVisit ? lead.home : target.home, animate);
+        await this.move(debuggerVisit ? target : lead, this.visitSpot(debuggerVisit ? lead : target), animate);
       }
       this.showBubble(event.from || "tech_lead", event.objective || `Handoff to ${event.to}`);
       return;
     }
-    if (event.type === "activate" && event.agent !== "tech_lead") {
-      const lead = this.actors.get("tech_lead");
-      if (lead) await this.move(lead, lead.home, animate);
+    if (event.type === "activate") {
+      const visitors = [...this.actors.values()].filter((actor) => actor.avatar.x !== actor.home.x || actor.avatar.y !== actor.home.y);
+      await Promise.all(visitors.map((actor) => this.move(actor, actor.home, animate)));
     }
     const agent = event.agent || (event.type === "approval" ? "tech_lead" : "tech_lead");
     const thought = ["tool_call", "blocked"].includes(event.type);
     this.showBubble(agent, describe(event), thought);
-    if (event.type === "tests" && (event.failed > 0 || event.lint_issues > 0)) this.showBug();
   }
 
   async playEvent(index) {
     const event = events[index];
-    if (event) await this.applyEvent(event, true);
+    if (event) await this.applyEvent(event, true, computeStats(events, index + 1).working);
   }
 
   seek(index) {
     this.clearBubbles();
+    this.showWorking(computeStats(events, index + 1).working);
     for (const actor of this.actors.values()) {
       this.cancelMotion(actor);
       actor.avatar.setPosition(actor.home.x, actor.home.y);
@@ -296,12 +383,12 @@ class OfficeScene extends Phaser.Scene {
     for (let item = 0; item <= index; item += 1) {
       const event = events[item];
       if (event.type === "handoff") {
-        const lead = this.actors.get(event.from || "tech_lead");
-        const target = this.actors.get(event.to);
-        if (lead && target) lead.avatar.setPosition(target.home.x, target.home.y);
-      } else if (event.type === "activate" && event.agent !== "tech_lead") {
-        const lead = this.actors.get("tech_lead");
-        if (lead) lead.avatar.setPosition(lead.home.x, lead.home.y);
+        const from = this.actors.get(event.from || "tech_lead");
+        const to = this.actors.get(event.to);
+        const [visitor, host] = event.to === "debugger" ? [to, from] : [from, to];
+        if (visitor && host) visitor.avatar.setPosition(this.visitSpot(host).x, this.visitSpot(host).y);
+      } else if (event.type === "activate") {
+        for (const actor of this.actors.values()) actor.avatar.setPosition(actor.home.x, actor.home.y);
       }
     }
     if (events[index]) {
@@ -312,6 +399,7 @@ class OfficeScene extends Phaser.Scene {
 
   loadEvents() {
     for (const actor of this.actors.values()) this.cancelMotion(actor);
+    this.tweens.killAll();
     this.children.removeAll(true);
     this.actors.clear();
     this.blockedCells.clear();
@@ -352,9 +440,123 @@ let liveSocket = null;
 let liveRenderQueue = Promise.resolve();
 
 function setCaption(event, index) {
+  renderStats();
   eventKind.textContent = event ? event.type.replaceAll("_", " ").toUpperCase() : "READY";
   eventCaption.textContent = event ? describe(event) : "Load a run log or the sample to begin.";
   eventCount.textContent = events.length ? `${Math.max(index + 1, 0)} / ${events.length}` : "No run loaded";
+}
+
+function renderStats() {
+  const stats = computeStats(events, cursor + 1);
+  const energy = document.querySelector("#energy");
+  const share = stats.energyLeft / stats.energy;
+  document.querySelector("#energy-fill").style.width = `${share * 100}%`;
+  energy.setAttribute("aria-valuenow", String(stats.energyLeft));
+  energy.classList.toggle("low", share <= 0.4 && share > 0.15);
+  energy.classList.toggle("critical", share <= 0.15);
+  document.querySelector("#energy-text").textContent = events.length
+    ? `${stats.energyLeft} of ${stats.energy} activations left · ${stats.tokens.toLocaleString("en")} tokens`
+    : "No run loaded";
+  const seconds = Math.round(stats.seconds);
+  document.querySelector("#clock-text").textContent = events.length
+    ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
+    : "";
+
+  const body = document.querySelector("#stats-body");
+  const focused = document.activeElement?.dataset?.agent; // rows are rebuilt on every event
+  const rows = Object.entries(stats.agents).sort(([, a], [, b]) => b.tasksDone - a.tasksDone || b.tokens - a.tokens);
+  body.replaceChildren(...rows.map(([name, agent]) => {
+    const row = document.createElement("tr");
+    row.classList.toggle("working", stats.working.includes(name));
+    const cells = [agent.tasksDone, agent.fixLoops, agent.bestStreak, agent.activations, agent.tokens.toLocaleString("en")];
+    // The name opens the same panel as the desk, for keyboard and screen reader users.
+    const open = Object.assign(document.createElement("button"), { type: "button", className: "agent-link", textContent: name.replaceAll("_", " ") });
+    open.dataset.agent = name;
+    open.addEventListener("click", () => showDesk(name));
+    const first = document.createElement("td");
+    first.append(open);
+    row.append(first, ...cells.map((value) => Object.assign(document.createElement("td"), { textContent: value })));
+    return row;
+  }));
+  if (focused) body.querySelector(`[data-agent="${focused}"]`)?.focus();
+  if (openDesk) renderDesk(openDesk, stats);
+}
+
+function renderDesk(name, stats = computeStats(events, cursor + 1)) {
+  const agent = stats.agents[name] || { tasksDone: 0, fixLoops: 0, bestStreak: 0, activations: 0, tokens: 0, artifacts: [], files: [] };
+  document.querySelector("#desk-name").textContent = name.replaceAll("_", " ");
+  const facts = [["Status", stats.working.includes(name) ? "Working" : "At the desk"], ["Tasks done", agent.tasksDone], ["Fix loops", agent.fixLoops],
+    ["First-try streak", agent.bestStreak], ["Activations", agent.activations], ["Tokens", agent.tokens.toLocaleString("en")]];
+  document.querySelector("#desk-stats").replaceChildren(...facts.flatMap(([label, value]) => [
+    Object.assign(document.createElement("dt"), { textContent: label }),
+    Object.assign(document.createElement("dd"), { textContent: value }),
+  ]));
+  const items = [...agent.artifacts.map((item) => ({ item, kind: "artifacts" })), ...agent.files.map((item) => ({ item, kind: "files" }))];
+  const list = document.querySelector("#desk-artifacts");
+  list.replaceChildren(...items.map(({ item, kind }) => {
+    const entry = document.createElement("li");
+    if (runId) {
+      const button = Object.assign(document.createElement("button"), { type: "button", textContent: item });
+      button.addEventListener("click", () => readDocument(kind, item));
+      entry.append(button);
+    } else entry.textContent = item;
+    return entry;
+  }));
+  if (!items.length) list.append(Object.assign(document.createElement("li"), { textContent: "Nothing written yet." }));
+}
+
+function showDesk(name) {
+  openDesk = name;
+  document.querySelector("#artifact-text").hidden = true;
+  document.querySelector("#desk-panel").hidden = false;
+  renderDesk(name);
+}
+
+function closeDesk() {
+  openDesk = null;
+  document.querySelector("#desk-panel").hidden = true;
+}
+
+async function readDocument(kind, name) {
+  const view = document.querySelector("#artifact-text");
+  view.hidden = false;
+  view.textContent = "Loading…";
+  try {
+    const response = await fetch(`/api/runs/${encodeURIComponent(runId)}/${kind}/${name.split("/").map(encodeURIComponent).join("/")}`);
+    if (!response.ok) throw new Error(response.status === 404 ? "This document no longer exists." : `Server returned ${response.status}.`);
+    view.textContent = await response.text();
+  } catch (error) {
+    view.textContent = `Could not open ${name}: ${error.message}`;
+  }
+}
+
+async function listSavedRuns() {
+  try {
+    const response = await fetch("/api/runs");
+    if (!response.ok) return;
+    const { runs } = await response.json();
+    const select = document.querySelector("#run-select");
+    select.append(...runs.map((id) => Object.assign(document.createElement("option"), { value: id, textContent: id })));
+    document.querySelector("#run-picker").hidden = runs.length === 0;
+    const wanted = new URLSearchParams(window.location.search).get("run");
+    if (wanted && runs.includes(wanted)) {
+      select.value = wanted;
+      await openSavedRun(wanted);
+    }
+  } catch (_) {
+    // Opened as a file or from a plain web server: the file picker and the sample still work.
+  }
+}
+
+async function openSavedRun(id) {
+  try {
+    const response = await fetch(`/api/runs/${encodeURIComponent(id)}/events`);
+    if (!response.ok) throw new Error(`Server returned ${response.status}.`);
+    loadEvents(parseEventFile(await response.text()), id, id);
+  } catch (error) {
+    eventKind.textContent = "LOAD ERROR";
+    eventCaption.textContent = error.message;
+  }
 }
 
 function updateControls() {
@@ -367,7 +569,7 @@ function updateControls() {
   timeline.value = String(Math.max(cursor, 0));
 }
 
-function loadEvents(nextEvents, label) {
+function loadEvents(nextEvents, label, savedRunId = null) {
   if (!Array.isArray(nextEvents) || !nextEvents.length) throw new Error("No events were found in this file.");
   for (let index = 0; index < nextEvents.length; index += 1) {
     const event = nextEvents[index];
@@ -376,7 +578,9 @@ function loadEvents(nextEvents, label) {
   }
   playbackToken += 1;
   events = nextEvents;
+  runId = savedRunId;
   cursor = -1;
+  closeDesk();
   setCaption(null, cursor);
   eventCaption.textContent = `${label}: ${events.length} events ready. Press Play.`;
   updateControls();
@@ -389,7 +593,7 @@ function appendLiveEvent(event) {
   if (scene) scene.createActors(agentsIn([event]));
   updateControls();
   liveRenderQueue = liveRenderQueue.then(async () => {
-    if (scene) await scene.applyEvent(event, true);
+    if (scene) await scene.applyEvent(event, true, computeStats(events, index + 1).working);
     cursor = index;
     timeline.value = String(cursor);
     setCaption(event, cursor);
@@ -409,7 +613,9 @@ liveForm.addEventListener("submit", async (event) => {
   meetingRoom.hidden = true;
   liveStatus.textContent = "Creating a live run…";
   events = [];
+  runId = null;
   cursor = -1;
+  closeDesk();
   setCaption(null, cursor);
   updateControls();
   if (scene) scene.loadEvents();
@@ -422,7 +628,7 @@ liveForm.addEventListener("submit", async (event) => {
       body: JSON.stringify({ request }),
     });
     if (!response.ok) throw new Error(`Server returned ${response.status}.`);
-    const { run_id: runId } = await response.json();
+    ({ run_id: runId } = await response.json());
     const socketScheme = window.location.protocol === "https:" ? "wss:" : "ws:";
     liveSocket = new WebSocket(`${socketScheme}//${window.location.host}/ws/runs/${encodeURIComponent(runId)}`);
     liveSocket.addEventListener("open", () => {
@@ -542,6 +748,8 @@ sampleButton.addEventListener("click", async () => {
   }
 });
 
+document.querySelector("#desk-close").addEventListener("click", closeDesk);
+document.querySelector("#run-select").addEventListener("change", (event) => { if (event.target.value) openSavedRun(event.target.value); });
 playButton.addEventListener("click", play);
 pauseButton.addEventListener("click", () => {
   playbackToken += 1;
@@ -551,7 +759,8 @@ timeline.addEventListener("input", (event) => seek(event.target.value));
 speedSelect.addEventListener("change", (event) => { speed = Number(event.target.value) || 1; });
 
 window.addEventListener("load", () => {
-  if (!window.Phaser) {
+  if (window.Phaser) listSavedRuns();
+  else {
     eventKind.textContent = "PHASER MISSING";
     eventCaption.textContent = "The pinned Phaser script did not load. Check the network connection and refresh.";
   }

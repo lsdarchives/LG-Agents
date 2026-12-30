@@ -1,12 +1,15 @@
 """Local FastAPI server for streaming DevTeam runs into the office viewer."""
 
 import asyncio
+import re
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from devteam.config import RUNS_ROOT, WORKSPACE_ROOT
 from devteam.team_graph import (
     build_pipeline,
     new_run_id,
@@ -15,6 +18,7 @@ from devteam.team_graph import (
     run_config,
 )
 from devteam.team_state import initial_team_state
+from devteam.toolbox import ToolError, Workspace
 
 OFFICE_ROOT = Path(__file__).resolve().parent / "office"
 app = FastAPI(title="DevTeam Office", version="1.0")
@@ -93,6 +97,46 @@ async def create_run(body: NewRun) -> dict:
         "status": "created",
     }
     return {"run_id": run_id}
+
+
+def _run_folder(root: Path, run_id: str) -> Path:
+    """The folder of an existing run. Ids are plain names, so a request can't point anywhere else."""
+    folder = root / run_id
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", run_id) or not folder.is_dir():
+        raise HTTPException(status_code=404, detail="Unknown run")
+    return folder
+
+
+@app.get("/api/runs")
+def list_runs() -> dict:
+    """Saved runs that can be replayed, newest first."""
+    logs = sorted(RUNS_ROOT.glob("*/events.jsonl"), key=lambda path: path.stat().st_mtime, reverse=True)
+    return {"runs": [path.parent.name for path in logs]}
+
+
+@app.get("/api/runs/{run_id}/events", response_class=PlainTextResponse)
+def read_run_events(run_id: str) -> str:
+    log = _run_folder(RUNS_ROOT, run_id) / "events.jsonl"
+    if not log.is_file():
+        raise HTTPException(status_code=404, detail="This run has no event log")
+    return log.read_text(encoding="utf-8")
+
+
+@app.get("/api/runs/{run_id}/artifacts/{name}", response_class=PlainTextResponse)
+def read_run_artifact(run_id: str, name: str) -> str:
+    try:
+        return Workspace(_run_folder(WORKSPACE_ROOT, run_id)).read_artifact(name)
+    except ToolError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/runs/{run_id}/files/{path:path}", response_class=PlainTextResponse)
+def read_run_file(run_id: str, path: str) -> str:
+    """A generated project file; Workspace refuses paths outside the run's folder."""
+    try:
+        return Workspace(_run_folder(WORKSPACE_ROOT, run_id)).view_file(path)
+    except ToolError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.websocket("/ws/runs/{run_id}")

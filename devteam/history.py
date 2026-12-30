@@ -20,9 +20,9 @@ def size(messages: list[BaseMessage]) -> int:
 
 
 def short_args(args: dict, limit: int = 80) -> str:
-    """One-line summary of tool arguments (long content is elided)."""
+    """One-line summary of tool arguments: the path first, because long content cuts off the rest."""
     parts = []
-    for key, value in args.items():
+    for key, value in sorted(args.items(), key=lambda item: item[0] != "path"):
         text = str(value).replace("\n", " ")
         parts.append(f"{key}={text[:40] + '...' if len(text) > 40 else text!r}")
     line = ", ".join(parts)

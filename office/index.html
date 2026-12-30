@@ -6,17 +6,22 @@
     <title>DevTeam Office</title>
     <link rel="stylesheet" href="style.css">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/phaser/3.80.1/phaser.min.js" defer></script>
+    <link rel="icon" href="data:,">
+    <script src="stats.js" defer></script>
     <script src="main.js" defer></script>
   </head>
   <body>
     <main>
       <header class="topbar">
         <div>
-          <p class="eyebrow">DEVTEAM / MILESTONE B</p>
+          <p class="eyebrow">DEVTEAM</p>
           <h1>DevTeam office</h1>
           <p class="intro">Watch a live run or replay its event log.</p>
         </div>
         <div class="load-controls">
+          <label class="run-picker" id="run-picker" hidden>Saved run
+            <select id="run-select"><option value="">Choose…</option></select>
+          </label>
           <button id="sample-button" class="secondary">Load sample</button>
           <label class="file-button" for="event-file">Open events.jsonl</label>
           <input id="event-file" type="file" accept=".jsonl,.json,application/json,text/plain">
@@ -43,6 +48,13 @@
         </div>
       </section>
 
+      <section class="hud" aria-label="Team energy">
+        <span class="hud-label">Team energy</span>
+        <div class="energy" id="energy" role="meter" aria-valuemin="0" aria-valuemax="60" aria-valuenow="60" aria-label="Agent activations left"><i id="energy-fill"></i></div>
+        <span id="energy-text" class="hud-text">No run loaded</span>
+        <span id="clock-text" class="hud-text"></span>
+      </section>
+
       <section class="player" aria-label="Replay controls">
         <button id="play-button" class="primary" disabled>Play</button>
         <button id="pause-button" class="secondary" disabled>Pause</button>
@@ -58,12 +70,30 @@
         <span id="event-count" class="event-count">No run loaded</span>
       </section>
 
-      <section id="office-frame" aria-label="Office scene">
-        <div id="office-canvas"></div>
-      </section>
+      <div class="stage">
+        <section id="office-frame" aria-label="Office scene">
+          <div id="office-canvas"></div>
+        </section>
+        <aside id="desk-panel" class="desk-panel" hidden aria-label="Agent details">
+          <div class="desk-head">
+            <h2 id="desk-name"></h2>
+            <button id="desk-close" class="secondary" type="button" aria-label="Close agent details">Close</button>
+          </div>
+          <dl id="desk-stats"></dl>
+          <h3>Documents and files</h3>
+          <ul id="desk-artifacts"></ul>
+          <pre id="artifact-text" hidden tabindex="0"></pre>
+        </aside>
+      </div>
       <section class="event-card" aria-live="polite">
         <span id="event-kind" class="event-kind">READY</span>
         <p id="event-caption">Load a run log or the sample to begin.</p>
+      </section>
+      <section class="scoreboard" aria-label="Team statistics">
+        <table>
+          <thead><tr><th>Agent</th><th>Tasks done</th><th>Fix loops</th><th>First-try streak</th><th>Activations</th><th>Tokens</th></tr></thead>
+          <tbody id="stats-body"><tr><td colspan="6">Load a run to see the team's statistics.</td></tr></tbody>
+        </table>
       </section>
       <footer>Run logs stay on your machine. Replay works without an API key.</footer>
     </main>

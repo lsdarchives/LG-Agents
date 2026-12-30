@@ -42,6 +42,7 @@ class ToolCall(_Event):
     agent: str
     tool: str
     arg: str = ""  # short summary of the arguments
+    ok: bool = True  # False: the tool refused the call or failed
     task: str | None = None
 
 

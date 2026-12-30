@@ -183,7 +183,14 @@ def build_agent(
                     tool_calls.append({"tool": call["name"], "args": call["args"]})
                     first = str(out.content).splitlines()[0] if out.content else ""
                     print(f"  [{label}] {call['name']}({short_args(call['args'])}) -> {first[:90]}")
-                    emit("tool_call", agent=spec.name, tool=call["name"], arg=short_args(call["args"], 60), task=task_id)
+                    emit(
+                        "tool_call",
+                        agent=spec.name,
+                        tool=call["name"],
+                        arg=short_args(call["args"], 60),
+                        ok=not first.startswith("ERROR"),
+                        task=task_id,
+                    )
                     if call["name"] == "write_artifact" and first.startswith("Saved artifact"):
                         emit("artifact_written", agent=spec.name, name=str(call["args"].get("name", "")))
                     if call["name"] == "handoff":
