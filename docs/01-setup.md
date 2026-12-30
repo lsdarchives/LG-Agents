@@ -33,6 +33,10 @@ GROQ_API_KEY=...          # required: primary provider (Groq), from console.groq
 GOOGLE_API_KEY=...        # optional: Gemini fallback, from Google AI Studio
 ```
 
+Limits measured on a free Groq key in December 2026, for each model: 100 requests per day (they come back one
+by one, about every 15 minutes) and 8,000 tokens per minute. Your key may differ: Groq sends the current values in
+the `x-ratelimit-*` headers of every reply.
+
 ## 4. Checks per step
 
 | Step | Check | Command / how |
@@ -60,6 +64,15 @@ See [06-v2-guide.md](06-v2-guide.md) for each step's walkthrough.
 | 14 | Tech Lead routes the planning team through validated handoffs and LangGraph `Command` | `.venv\Scripts\python -m pytest checks -q`, then `.venv\Scripts\python -X utf8 -m checks.phase03` (requires `.env`; expect `phase 3 check: PASS`; route and artifacts are saved under `runs/` and `workspace/`) |
 | 14b | Replay a saved run in the Phaser office, offline from the LLM | Open `office/index.html`, click **Load sample**, then load `runs/<run_id>/events.jsonl` with **Open events.jsonl** |
 | 15 | Completed plans pause for approval; stream events live and approve, reject, or edit the task board | Run `.venv\Scripts\python -m server`, open `http://127.0.0.1:8000`, then start a request; the meeting room accepts task-board edits. CLI approval remains available with `devteam.team_graph --approve-plan <run_id>` or `--reject-plan <run_id>` |
+| 16 | Each approved task is tested first, built, checked for real and fixed within limits | `.venv\Scripts\python -m pytest checks -q`, then `.venv\Scripts\python -X utf8 -m checks.phase04` (requires `.env`; expect `phase 4 check: PASS`). If it stops at a limit, continue with `.venv\Scripts\python -X utf8 -m checks.phase04 <run_id>` |
+| 17 | Advisors, builder choice, plan rules, blocked agents, allowed commands | `.venv\Scripts\python -m pytest checks/test_step17.py checks/test_exec.py -q` |
+| 18 | Whole-project checks, reviews, findings become fix tasks, request size limit | `.venv\Scripts\python -m pytest checks/test_step18.py checks/test_history.py -q` |
+| 19 | Independent tasks really run at the same time and can't overwrite each other's files | `.venv\Scripts\python -m pytest checks/test_step19.py -q` |
+| 19b | The office's numbers match the engine's state | `.venv\Scripts\python -m pytest checks/test_office_stats.py -q` (needs Node.js), then run `.venv\Scripts\python -m server` and open `http://127.0.0.1:8000/?run=<run_id>` |
+| 20 | Pinned versions, clean install, smoke check, README | `.venv\Scripts\python -m pytest checks/test_step20.py -q` |
+| 21, 22 | Docker sandbox and services | Not built yet; needs Docker |
+| 23 | Designers and accessibility review only when needed; the cloud engineer can't deploy | `.venv\Scripts\python -m pytest checks/test_step23.py -q` |
+| 24 | The evaluation pauses, continues and reports what was measured | `.venv\Scripts\python -m pytest checks/test_evaluate.py -q`, then `.venv\Scripts\python -X utf8 -m checks.evaluate --list` and `.venv\Scripts\python -X utf8 -m checks.evaluate salon` (requires `.env`; one app can take more than one day of a free tier) |
 
 Lint the project code itself:
 

@@ -89,6 +89,15 @@ A run's public record: one validated JSON event per line (who was activated, whi
 what they wrote, how it ended). It is written for observers (the office view, dashboards, you)
 and is separate from the checkpoint, which belongs to the engine.
 
+### Repair, retry, stop
+Errors come in three kinds. Mechanical ones with a clear intent are repaired in code. Passing ones (rate limits,
+overload, a lost connection, one malformed reply) are retried a limited number of times. Everything else stops
+the run with its reason, in a state that can be resumed.
+
+### Rules in code, judgement in models
+If a program can decide it (is the plan valid, may this file be written, does this finding block), a program
+decides it. Models get the questions that need judgement: what to build, what is wrong, whether it is good.
+
 ### Output contract
 An agent's word that it is "done" is not evidence. The builder checks the outputs an agent is
 supposed to leave behind (its `writes`) and refuses "done" when they don't exist.
@@ -1843,31 +1852,772 @@ run and reject its plan. Then inspect the saved event log and checkpoint state.
   validated events from LangGraph's custom stream.
 
 ### Step 16: One builder and the per-task quality loop
-_Written when the step is built._
+
+**Goal:** turn an approved plan into working code. For each task, a test engineer writes tests, a builder
+writes code, and a tool runs the tests and the linter for real. Failures go to a debugger and back to the
+builder, a limited number of times.
+
+#### Concepts
+
+- **Tests first, from the design.** The test engineer sees the task and the design, never the code. Tests
+  written from the code only prove that the code does what it does.
+- **The tool decides, not the agent.** `qa_runner` is not a model. It installs the project's packages in a
+  temporary virtual environment, runs `pytest` and `ruff`, and returns numbers. A builder that says "done"
+  still has to pass; a builder that says "failed" still gets tested, because agents are wrong about that too.
+- **A bounded fix loop.** `qa_runner → debugger → builder → qa_runner`, at most `MAX_FIX_LOOPS` (4) times per
+  task. The debugger never edits. It returns a diagnosis and says who is to blame. If the test is wrong, the
+  test engineer may correct it, once.
+- **Repair what is mechanical.** Free models regularly send broken tool calls. If the intent is clear, fix the
+  call in code; if not, ask again a limited number of times. Never let one bad reply end a long run.
+
+#### Code: decide where a task goes next
+
+One small function holds all the routing after an agent finished its part. Everything it needs is on the task.
+
+`devteam/team_graph.py`:
+
+```python
+def _after_task_agent(name: str, task: dict, data: dict | None) -> tuple[str, str, dict]:
+    """Where a task goes after `name` finished its part: (next node, objective, task changes)."""
+    task_id, owner = task["id"], owner_of(task)
+    if name == "test_engineer" and (task.get("fixing_test") or owner == "test_engineer"):
+        return "qa_runner", f"Check {task_id} again with the corrected tests", {"fixing_test": False}
+    if name == "test_engineer":
+        return owner, f"Implement {task_id} using the approved design and tests", {}
+    if name == "debugger":
+        if (data or {}).get("blame") == "test" and not task.get("test_fix_used"):
+            changes = {"test_fix_used": True, "fixing_test": True}
+            return "test_engineer", f"Correct the test the debugger found wrong in {task_id}", changes
+        return owner, f"Apply the diagnosis and fix {task_id}", {}
+    return "qa_runner", f"Run the task quality loop for {task_id}", {}
+```
+
+#### Code: survive broken tool calls
+
+For a tool without arguments, GPT-OSS on Groq often sends `{""}` instead of `{}`, and does it again when
+asked. Asking again can't fix that, but the intent is certain, so the call is repaired:
+
+`devteam/llm.py`:
+
+```python
+def _repair_empty_arguments(exc: Exception, tool_names: set[str]) -> AIMessage | None:
+    """GPT-OSS often can't write "no arguments": for run_tests it sends {""} instead of {}, every time
+    it is asked. If a rejected call names a real tool and its arguments hold nothing but brackets
+    and quotes, the intent is clear: return it as a proper call with {}."""
+    error = _tool_use_error(exc)
+    if error is None:
+        return None
+    pattern = r'\s*\{\s*"name"\s*:\s*"([^"]+)"\s*,\s*"arguments"\s*:[\s{}"]*'
+    match = re.fullmatch(pattern, error.get("failed_generation") or "")
+    if not match or match.group(1) not in tool_names:
+        return None
+    print(f"  [llm] repaired empty arguments for {match.group(1)}")
+    call = {"name": match.group(1), "args": {}, "id": f"call_{uuid.uuid4().hex[:12]}"}
+    return AIMessage(content="", tool_calls=[call])
+```
+
+Other malformed calls are asked for again. The correction is added to a **copy** of the messages, so it never
+becomes part of the agent's own history:
+
+`devteam/llm.py`:
+
+```python
+def _invoke_with_retries(
+    model: Runnable, messages: list[BaseMessage], tier: Tier, names: set[str]
+) -> AIMessage:
+    """Invoke with the retries each kind of error deserves.
+
+    429, 5xx and connection errors are retried after RETRY_WAITS. A rejected, malformed tool call is asked for again at
+    once, up to MAX_TOOL_CALL_RETRIES times; the two limits are counted separately.
+    `names` are the tools bound to `model`; a call to any other name is treated as text.
+    """
+    request = messages
+    attempt = 0  # RETRY_WAITS used
+    tool_retries = 0
+    while True:
+        try:
+            return model.invoke(request)
+        except Exception as exc:
+            recovered = _recover_phantom_tool_call(exc, names) or _repair_empty_arguments(exc, names)
+            if recovered is not None:
+                return recovered
+            # Before _should_retry: the rejected text may itself contain "429" or "503".
+            if _tool_use_error(exc) is not None:
+                if tool_retries == MAX_TOOL_CALL_RETRIES:
+                    raise RuntimeError(
+                        f"{model_name(tier)} still sent a malformed tool call after "
+                        f"{MAX_TOOL_CALL_RETRIES} retries. Last error: {exc}"
+                    ) from exc
+                tool_retries += 1
+                print(f"  [retry] malformed tool call: asking again ({tool_retries}/{MAX_TOOL_CALL_RETRIES})")
+                # A new list: the correction must not stay in the agent's own history.
+                request = [*messages, HumanMessage(TOOL_CALL_NOTE)]
+                continue
+            if _is_too_large(exc):
+                raise PromptTooLarge(str(exc)) from exc
+            if not _should_retry(exc):
+                raise
+            if _is_daily_quota(exc):
+                raise DailyQuotaUsedUp(
+                    f"Daily quota for {model_name(tier)} is used up; switch PROVIDER or "
+                    "MODEL_TIERS in devteam/config.py, or wait for the reset."
+                ) from exc
+            if attempt == len(RETRY_WAITS):
+                raise RuntimeError(
+                    f"Still rate-limited, overloaded or unreachable after {len(RETRY_WAITS)} retries. "
+                    f"Last error: {exc}"
+                ) from exc
+            wait = max(RETRY_WAITS[attempt], round(_suggested_wait(exc)))
+            print(f"  [retry] {type(exc).__name__}: waiting {wait}s ({attempt + 1}/{len(RETRY_WAITS)})")
+            time.sleep(wait)
+            attempt += 1
+```
+
+#### Code: something to install
+
+Tests can only run if the packages the code imports are installed. The first quality check used to fail on a
+project without a `requirements.txt`, and the debugger then blamed the code. Now the stack profile lists its
+base packages, and the file exists before anyone works:
+
+`devteam/qa.py`:
+
+```python
+def ensure_requirements(workspace: Workspace, profile: dict) -> bool:
+    """Create requirements.txt from the profile's `dependencies` so QA has something to install.
+
+    Returns True if it was created. An existing manifest is left alone, and so are profiles that
+    install another way (e.g. `pip install -e .`). Builders add the other packages they import.
+    """
+    if "requirements.txt" not in profile.get("install", "") or _fingerprint(workspace.root)[1]:
+        return False
+    packages = profile.get("dependencies", [])
+    header = "# Installed before the tests run. List every third-party package the code imports."
+    workspace.create_file("requirements.txt", "\n".join([header, *packages]) + "\n")
+    print(f"[setup] created requirements.txt: {', '.join(packages) or '(no base packages)'}")
+    return True
+```
+
+"No internet" is nobody's bug either. It must stop the run (which can be resumed), not count as a failed test:
+
+`devteam/qa.py`:
+
+```python
+def _pip_install(command: list[str], cwd: Path) -> tuple[int | None, str]:
+    """Run a pip install, waiting and trying again if the connection is the problem."""
+    for wait in [*RETRY_WAITS, None]:
+        code, output = run_in_project(command, cwd, timeout=INSTALL_TIMEOUT)
+        if code == 0 or not NETWORK_ERROR.search(output):
+            return code, output
+        if wait is not None:
+            print(f"  [setup] no connection to the package index: trying again in {wait}s")
+            time.sleep(wait)
+    raise NetworkDown("Packages could not be downloaded: no internet connection. Resume the run when it is back.")
+```
+
+#### Design notes
+
+- **Tell agents what is expected to be missing.** The test engineer used to stop because the source files
+  "were not provided". They can't exist yet. The input now says so: *"Not written yet: ... This is expected"*.
+- **Split by feature, not by layer.** A plan with a "models" task, a "services" task and a "routes" task has no
+  task that can be tested on its own. One endpoint per task, with every file it needs, can.
+- **Generated code must not see your keys.** The environment handed to the tests leaves out every variable
+  whose name looks like a secret.
+
+#### Check
+
+```powershell
+.venv\Scripts\python -m pytest checks -q                    # offline, no model calls
+.venv\Scripts\python -X utf8 -m checks.phase04               # live: plans, builds, reviews and packages a notes API
+.venv\Scripts\python -X utf8 -m checks.phase04 <run_id>      # continue a run that crashed or hit a limit
+```
+
+**Try it:** open `workspace/<run_id>/.devteam/test_report_t1.json` after a run and compare it with what the
+builder claimed in `runs/<run_id>/events.jsonl`.
+
+**Check yourself:**
+
+1. Why does a builder that reports "failed" still go to `qa_runner`?
+2. Why may a test be corrected only once per task?
+3. What would go wrong if the "your call was malformed" note stayed in the agent's history?
+
+**Gotchas:**
+
+- **This is not a sandbox.** A temporary virtual environment protects your packages, not your computer. Only
+  run requests you wrote yourself.
+- **Lint rules can contradict a framework.** FastAPI's `Depends()` in a default argument breaks ruff's B008.
+  The stack profile ships a `ruff.toml` that allows it, and agents may not edit that file.
+- **Pytest plugins belong to the project.** Each project has its own environment, so `pytest-django` and
+  friends load normally. Turning plugin loading off, as v1 does, breaks them.
 
 ### Step 17: All builders and domain advisors
-_Written when the step is built._
+
+**Goal:** use the right specialist for each task, and give the planners domain knowledge they lack.
+
+#### Concepts
+
+- **Advisors add rules, not code.** Between the PRD and the design, the Tech Lead may consult one of six
+  advisors (e-commerce, SaaS, bookings, data analysis, ML/AI, document processing). It writes `domain_notes`:
+  business rules and edge cases such as "never oversell stock".
+- **The plan names the builder.** Each task has an `owner_role`. The graph sends the task there, so no model
+  call is spent on choosing.
+- **A plan is checked before a person sees it.** Rules that a program can check are not left to a prompt.
+- **Blocked means ask.** An agent with a real question gets an answer from the Tech Lead, taken from the PRD
+  and design, and tries again. At most three times per task.
+
+#### Code: plan rules
+
+`write_artifact("tasks.json")` runs this check. If it fails, the project manager gets the message as a tool
+error and corrects the plan in the same activation.
+
+`devteam/tasks.py`:
+
+```python
+def check_plan(value: object) -> list[dict]:
+    """Validate a plan written by an agent. Raises ValueError/TypeError saying what to change."""
+    tasks = validate_task_board(value)
+    owners: dict[str, list[str]] = defaultdict(list)
+    for task in tasks:
+        profile = stack_profile(task.get("stack"))
+        usable = [stack["name"] for stack in available_stacks(docker=False)]
+        if not profile or profile["name"] not in usable:
+            raise ValueError(f"task {task['id']} has stack {task.get('stack')!r}; use a Python stack profile: {usable}")
+        for criterion in task.get("acceptance", []):
+            owners[str(criterion)].append(task["id"])
+    shared = {criterion: ids for criterion, ids in owners.items() if len(ids) > 1}
+    if shared:
+        listing = "; ".join(f"{criterion} is in {', '.join(ids)}" for criterion, ids in shared.items())
+        raise ValueError(
+            f"each criterion belongs to exactly one task, the one whose files make it pass ({listing}). "
+            "Split by feature instead of by layer, so one task holds everything its criteria need"
+        )
+    return tasks
+```
+
+#### Code: an allow-list for commands
+
+Some builders need to run more than tests. `run_command` accepts only programs that appear in the stack
+profile, has no shell, and refuses everything that would change a real environment.
+
+`devteam/toolbox/exec.py`:
+
+```python
+def parse_command(cmd: str, profile: dict | None) -> list[str]:
+    """Split `cmd` into arguments, or raise ToolError if it isn't allowed."""
+    try:
+        words = shlex.split(cmd)
+    except ValueError as exc:
+        raise ToolError(f"cannot parse the command: {exc}") from exc
+    if not words:
+        raise ToolError("command is empty")
+    allowed = allowed_programs(profile)
+    if words[0] not in allowed:
+        raise ToolError(f"{words[0]!r} is not allowed; use one of {sorted(allowed)}")
+    inline = words.index("-c") + 1 if words[0] == "python" and "-c" in words else None
+    for position, word in enumerate(words[1:], start=1):
+        if position == inline:  # Python source, not a path or shell syntax
+            if STARTS_PROGRAMS.search(word):
+                raise ToolError("inline Python may not start other programs; use run_command for allowed ones")
+            continue
+        if SHELL_SYNTAX.search(word):
+            raise ToolError("pipes, redirects and chained commands are not supported; run one command")
+        if word.lower() in FORBIDDEN_WORDS:
+            raise ToolError(f"{word!r} is never allowed: write and validate only, do not change real environments")
+        if ".." in re.split(r"[\\/]", word) or re.match(r"^([A-Za-z]:)?[\\/]", word):
+            raise ToolError(f"{word!r} points outside the project; use paths relative to the project root")
+    return words
+```
+
+#### Design notes
+
+- **Error messages are prompts.** "AC-3 is in T1, T2. Split by feature instead of by layer" tells the model
+  what to do. "Invalid plan" does not.
+- **At most one advisor.** Several advisors give long, partly conflicting notes, and every later agent pays for
+  them in tokens.
+
+**Check:** `.venv\Scripts\python -m pytest checks/test_step17.py checks/test_exec.py -q`
+
+**Try it:** ask for a salon booking app and look at which advisor is chosen, then read `domain_notes.md`.
+
+**Check yourself:**
+
+1. Which plan rules could you not check in code?
+2. Why does `python -c` need its own rule in the command check?
+
+**Gotchas:**
+
+- **An advisor that fails must not stop planning.** Its notes are optional; the architect continues without.
+- **Words are matched exactly.** `up` is refused, `setup.py` is not.
 
 ### Step 18: Review stage
-_Written when the step is built._
+
+**Goal:** let a second pair of eyes look at the finished project, and make sure findings get fixed.
+
+#### Concepts
+
+- **First the facts, then opinions.** Before any reviewer runs, the whole test suite, the linter and a smoke
+  check run on the complete project. Tasks that pass alone can still break each other.
+- **Reviewers judge, code decides.** A reviewer returns findings with a severity. Which severities block, who
+  must fix a finding, and how many rounds are allowed are rules in Python.
+- **Only review what changed.** Round two shows a diff against what was reviewed in round one.
+- **Findings become tasks.** A blocking finding turns into a fix task for the agent that owns the file, and
+  goes through the same quality loop as every other task.
+
+#### Code: what blocks, and who fixes it
+
+`devteam/review.py`:
+
+```python
+def blocking_findings(reviews: dict[str, dict]) -> list[dict]:
+    """Every finding that must be fixed. A reviewer that rejects without saying why still blocks."""
+    found = []
+    for reviewer, (_, key, blocking) in REVIEWERS.items():
+        review = reviews.get(reviewer) or {}
+        listed = [item for item in review.get(key) or [] if isinstance(item, dict)]
+        serious = [item for item in listed if str(item.get("severity", "")).lower() in blocking]
+        if not serious and not listed and review.get("verdict") in {"request_changes", "fail"}:
+            serious = [{"severity": "major", "problem": "rejected without listing a finding"}]
+        found += [{**item, "reviewer": reviewer} for item in serious]
+    return found
+```
+
+`devteam/review.py`:
+
+```python
+def _owner(finding: dict, board: list[dict]) -> tuple[str, str | None]:
+    """(agent that fixes it, stack). Whoever's task contains the file, else the owner the reviewer named."""
+    path = _normalize(finding.get("file"))
+    task = next((t for t in board if path and path in t.get("files", [])), None)
+    if path.startswith("tests/"):  # builders may not edit tests
+        return "test_engineer", None
+    if task:
+        return owner_of(task), task.get("stack")
+    named = finding.get("owner")
+    return (named if named in BUILDERS else DEFAULT_BUILDER), None
+```
+
+#### Code: stay under the request limit
+
+Eight thousand tokens a minute is also the limit for a single request. A long tool conversation passes that.
+`fit` shortens the **copy that is sent**, and always by whole tool rounds:
+
+`devteam/history.py`:
+
+```python
+def fit(messages: list[BaseMessage], limit: int) -> list[BaseMessage]:
+    """Return `messages`, shortened to about `limit` characters if they are longer."""
+    if size(messages) <= limit:
+        return messages
+    prefix, rounds = messages[:PREFIX], _rounds(messages[PREFIX:])
+    done: list[str] = []
+
+    def assembled() -> list[BaseMessage]:
+        note = [HumanMessage("Already done in this activation (older steps, shortened):\n" + "\n".join(done))] if done else []
+        return [*prefix, *note, *(m for group in rounds for m in group)]
+
+    while len(rounds) > 1 and size(assembled()) > limit:
+        done += _describe(rounds.pop(0))
+    excess = size(assembled()) - limit
+    if excess > 0 and len(prefix) == PREFIX:
+        prefix = [prefix[0], _shorten_inputs(prefix[1], excess)]
+    return assembled()
+```
+
+#### Design notes
+
+- **No verdict is not an approval.** If a reviewer's JSON can't be read, the run stops as partial. Treating
+  silence as "fine" would make the review worthless on exactly the days it breaks.
+- **Give the scanner's output to the reviewer.** `bandit` finds the mechanical problems for free; the model
+  decides which are real and looks for logic flaws the scanner can't see.
+- **Two rounds, then stop.** If a review still blocks after two rounds, a person should look.
+
+**Check:** `.venv\Scripts\python -m pytest checks/test_step18.py checks/test_history.py -q`
+
+**Check yourself:**
+
+1. Why are old tool rounds replaced as a whole, instead of cutting long arguments to `[trimmed]`?
+2. What would happen to a finding in a file under `tests/`? Why not send it to the builder?
+
+**Gotchas:**
+
+- **Placeholders get copied into files.** A model that sees `content="[trimmed]"` in its history may well write
+  exactly that into a file later.
+- **Fix tasks must pass the whole suite**, not only their own tests, or a fix can quietly break another task.
 
 ### Step 19: Parallel tasks with Send
-_Written when the step is built._
+
+**Goal:** build tasks that don't depend on each other at the same time, without them getting in each other's way.
+
+#### Concepts
+
+- **`Send` starts a branch with its own state.** A node normally returns the name of the next node.
+  `Send(node, state)` starts that node with a state you hand it, and you can return several at once.
+- **One place that starts and ends.** Every branch ends in `select_task`, the only node that starts tasks or
+  ends the build. Without that, two finishing branches could both decide "I was the last one".
+- **State that belongs to a task lives on the task.** Two branches writing one global `diagnosis` field would
+  overwrite each other. The `merge_tasks` reducer merges by task id, so branches never collide.
+- **File ownership.** A file belongs to the unfinished task that lists it or wrote it first. Others get a tool
+  error they can react to.
+- **Reserved budgets.** A branch can't see how much another one spends, so each task reserves its share of
+  the activation limit when it starts and returns what is left.
+
+#### Code: which tasks may start
+
+`devteam/team_graph.py`:
+
+```python
+def _tasks_to_start(state: TeamState, active: list[dict]) -> list[dict]:
+    """Ready tasks that can run now: a free slot, no shared files, and enough activations reserved."""
+    tasks = state["task_board"]
+    done = {task["id"] for task in tasks if task.get("status") == "done"}
+    ready = [t for t in tasks if t.get("status", "todo") == "todo" and set(t.get("depends_on", [])) <= done]
+    available = MAX_ACTIVATIONS - state["activations"] - sum(_budget_left(state, task) for task in active)
+    busy = {path for task in active for path in task.get("files", [])}
+    chosen: list[dict] = []
+    for task in ready:
+        # A fix must pass the whole suite, and a task without a file list could touch anything.
+        alone = task.get("kind") == "fix" or not task.get("files")
+        running = len(active) + len(chosen)
+        budget = min(MAX_TASK_ACTIVATIONS, available)
+        if running >= MAX_PARALLEL_BUILDERS or budget < MIN_TASK_ACTIVATIONS:
+            break
+        if (alone and running) or busy & set(task.get("files", [])):
+            continue
+        chosen.append({**task, "budget_left": budget})
+        if alone:
+            break
+        available -= budget
+        busy |= set(task["files"])
+    return chosen
+```
+
+#### Code: open one branch per task
+
+`devteam/team_graph.py`:
+
+```python
+def _branch(state: TeamState, task_id: str, update: dict) -> dict:
+    """The copy of the state that a task's next node receives."""
+    return {
+        **state,
+        "current_task": task_id,
+        "task_board": merge_tasks(state["task_board"], update.get("task_board")),
+        "activations": state["activations"] + update.get("activations", 0),
+    }
+```
+
+```python
+branches = [Send(node, _branch(state, task_id, update)) for task_id, node in first_nodes.items()]
+return Command(goto=branches or "select_task", update=update)
+```
+
+#### Code: the file guard
+
+`devteam/claims.py`:
+
+```python
+class TaskGuard:
+    """Checks every file an agent wants to write while it works on one task."""
+
+    def __init__(self, root: Path, task: dict, agent: str):
+        self.root, self.task_id, self.agent = root, task["id"], agent
+        self.test_target = task.get("test_file") or ""
+
+    def __call__(self, path: str) -> None:
+        """Raise ToolError if this agent may not write `path`; otherwise claim it for the task."""
+        if path in QUALITY_SETTINGS:
+            raise ToolError(f"{path} holds the project's quality rules; fix the code instead")
+        is_test = path.startswith("tests/")
+        if self.agent == TEST_WRITER:
+            allowed = path == self.test_target or path in TEST_SUPPORT or (is_test and self.test_target == "tests")
+            if not allowed:
+                raise ToolError(f"you may only write {self.test_target or 'test files'}, not {path}")
+        elif is_test:
+            raise ToolError("tests are read-only for you; if one is wrong, say so in handoff_notes with the reason")
+        if path in SHARED_FILES:
+            return
+        with _LOCK:
+            holder = _HOLDERS.setdefault(str(self.root), {}).setdefault(path, self.task_id)
+        if holder != self.task_id:
+            raise ToolError(f"{path} is being changed by task {holder} right now; do your task without changing it")
+```
+
+#### Design notes
+
+- **Parallel does not mean more requests per minute.** The free limit is per model, so requests to one model
+  still take turns (a semaphore in `llm.py`). The gain is that one task runs its tests while another one thinks.
+- **A failed task stops new ones, not running ones.** Work that is under way is allowed to finish.
+
+**Check:** `.venv\Scripts\python -m pytest checks/test_step19.py -q`. One test uses a barrier: it only passes if
+two builders are really inside their node at the same moment.
+
+**Check yourself:**
+
+1. Why can't `select_task` count finished branches in a normal state field without a reducer?
+2. Why does a fix task run alone?
+
+**Gotchas:**
+
+- **A branch works on a copy.** What it reads from the state is as old as the moment it was sent. Only what it
+  returns reaches the others.
+- **The linter sees everybody's files.** Files another task is still writing are left out of a task's lint.
+
+### Step 19b: The office game layer
+
+**Goal:** see at a glance how the team is doing: who is working, who is stuck, and how much budget is left.
+
+#### Concepts
+
+- **Numbers from the log, only from the log.** The page computes everything from `events.jsonl` in one pure
+  function. The same function works for a live run, a replay and any point on the timeline.
+- **Check the viewer against the engine.** A dashboard that is slightly wrong is worse than none. A Python test
+  runs the browser's own JavaScript with Node and compares it with the engine's final state.
+
+#### What you see
+
+| On screen | Meaning |
+|---|---|
+| Team energy | Agent activations left out of 60 |
+| Lit desks | Agents working right now; several when tasks run in parallel |
+| Click a desk | That agent's statistics, and the documents and files it wrote |
+| Table | Tasks done, fix loops, first-try streak, activations and tokens per agent |
+
+#### Design notes
+
+- **A crash must not count twice.** When a run crashes and continues, the log holds two `activate` events for
+  one piece of work, while the engine counts one. The statistics treat a repeated start as the same work.
+- **A refused write is not a file.** Tool events carry `ok`, so a desk only lists files that exist.
+- **The server only serves files of a run.** Run ids must be plain names, and every path goes through the same
+  guard the agents have.
+
+**Check:** `.venv\Scripts\python -m pytest checks/test_office_stats.py -q` (needs Node.js), then start the server and
+open `http://127.0.0.1:8000/?run=<run_id>`.
+
+**Gotchas:**
+
+- **Colour is not enough.** Working agents are also named in the table, and "reduce motion" is respected.
+- **The canvas has no keyboard focus.** The names in the table open the same panel as the desks.
 
 ### Step 20: Ops (devops, docs_writer)
-_Written when the step is built._
+
+**Goal:** prove that someone who downloads the project can install, test and start it.
+
+#### Concepts
+
+- **Pin what was tested.** `requirements.txt` gets the exact versions the tests passed with.
+- **A clean install is the real test.** The environment used while building may contain packages that
+  `requirements.txt` no longer lists. A brand-new one shows the truth.
+- **Smoke check.** One command per stack that loads the application. For FastAPI it also calls `GET /health`
+  through the test client. It does not start a web server.
+- **The code is final here.** `devops` and `docs_writer` may write packaging files and documentation. Changing
+  application code now would mean shipping something nobody reviewed.
+
+#### Code: pin and verify
+
+`devteam/ops.py`:
+
+```python
+def pin_requirements(ws: Workspace) -> list[str]:
+    """Rewrite requirements.txt with the exact versions the tests passed with. Returns the pins."""
+    path = ws.root / "requirements.txt"
+    if not path.is_file():
+        return []
+    environment = project_environment(ws.root)
+    environment.install()
+    code, output = run_in_project(
+        [str(environment.python), "-m", "pip", "list", "--format=json", "--disable-pip-version-check"], ws.root
+    )
+    if code != 0:
+        return []
+    versions = {_normalized(item["name"]): item["version"] for item in json.loads(output[output.index("[") :])}
+    lines, pins = [], []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        match = REQUIREMENT.match(line)
+        version = versions.get(_normalized(match.group(1))) if match else None
+        if version:
+            line = f"{match.group(1)}{match.group(2) or ''}=={version}"
+            pins.append(line)
+        lines.append(line)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return pins
+```
+
+`devteam/ops.py`:
+
+```python
+def check_clean_install(ws: Workspace, profiles: list[dict]) -> dict:
+    """Install the project into a brand-new environment, run every test, then the smoke check.
+
+    The environment used so far may hold packages that requirements.txt no longer lists; a new one
+    shows what someone who downloads the project gets."""
+    environment = _ProjectEnvironment(ws.root)
+    try:
+        report = run_task_checks(ws, "all", "tests", environment=environment)
+        smoke_ok, smoke_output = run_smoke(ws, profiles, environment.python)
+    finally:
+        environment.temp.cleanup()
+    ok = report["tests_clean"] and report["lint_clean"] and smoke_ok
+    return {**report, "smoke_ok": smoke_ok, "ok": ok, "output": f"{report['output']}\n\n{smoke_output}"}
+```
+
+#### Design notes
+
+- **Run the smoke check twice.** Once before the review, where a failure goes to a builder, and once after
+  packaging, where it goes to `devops`. Finding a missing `/health` route only at the end would hand the
+  problem to an agent that isn't allowed to fix it.
+- **`devops` gets two attempts**, the second with the real output of the first. After that the run ends as
+  partial, with the reason.
+
+**Check:** `.venv\Scripts\python -m pytest checks/test_step20.py -q`
+
+**Check yourself:** why is a `README.md` checked by looking for the file, and not by asking `docs_writer`?
+
+**Gotchas:**
+
+- **A clean install takes a minute or two.** That is the price for knowing instead of hoping.
+- **The Dockerfile is written, not built.** Building it needs Docker (step 21).
 
 ### Step 21: Stack profiles and Docker sandbox
-_Written when the step is built._
+_Not built yet: it needs Docker. Until then only the Python profiles are offered._
 
 ### Step 22: Services and presets
-_Written when the step is built._
+_Not built yet: it needs Docker._
 
 ### Step 23: Specialist agents
-_Written when the step is built._
+
+**Goal:** add roles that only some projects need, without making small projects slower.
+
+| Role | When it is used | Who decides |
+|---|---|---|
+| `api_designer` | The API is used by another component or by outside clients | Tech Lead |
+| `ui_ux_designer` | People use screens | Tech Lead |
+| `accessibility_reviewer` | The project contains user interface files | Code |
+| `deep_learning_engineer`, `rl_engineer`, `mlops_engineer`, `cloud_engineer` | A task needs them | The plan |
+
+`mobile_dev` is defined but not used yet: its stacks need Docker.
+
+#### Code: optional planners
+
+`devteam/team_graph.py`:
+
+```python
+def next_planning_targets(
+    artifacts: dict[str, str], last_result: dict | None = None, consulted: Collection[str] = ()
+) -> dict[str, list[str]]:
+    """Return the roles that may work next: the owner of the next missing planning artifact, plus the
+    optional roles for this moment: between the PRD and the design the domain advisors (at most one is
+    consulted), and between the design and the plan the designers (each at most once)."""
+    artifact_to_agent = {
+        "prd": "product_manager",
+        "design": "architect",
+        "tasks": "project_manager",
+    }
+    target = next((agent for artifact, agent in artifact_to_agent.items() if artifact not in artifacts), None)
+    if target is None:
+        return {"FINISH": []}
+    if last_result and last_result.get("agent") == target and last_result.get("status") != "done":
+        return {"FINISH": []}
+    targets = [target]
+    advised = "domain_notes" in artifacts or (last_result or {}).get("agent") in ADVISORS
+    if target == "architect" and not advised:
+        targets += ADVISORS
+    if target == "project_manager":
+        targets += [name for name, document in DESIGNERS.items() if document not in artifacts and name not in consulted]
+    registry = load_registry()
+    return {name: [read for read in registry.get(name).reads if read != "handoff"] for name in targets}
+```
+
+#### Code: a rule instead of a question
+
+Whether a project has a user interface can be seen from its files, so no model is asked:
+
+`devteam/review.py`:
+
+```python
+def has_ui(files: dict[str, str], profiles: list[dict]) -> bool:
+    """Does the project have a user interface to check? Static mockups from the design don't count."""
+    if any(profile.get("kind") in {"frontend", "mobile"} for profile in profiles):
+        return True
+    return any(Path(path).suffix in UI_FILES and not path.startswith("mockups/") for path in files)
+```
+
+#### Design notes
+
+- **A specialist may fill gaps, not overrule.** An API designer that adds pagination and `/api/v1` everywhere
+  contradicts the PRD, and then tests and code are written from different documents. Its prompt says: keep
+  everything the PRD and design state; the standards only cover what they leave open.
+- **"None" is an answer.** A builder that reads an API contract gets *"none: this project does not need one"*
+  if there is none. A bare "(not provided)" makes careful agents stop and ask for it.
+- **Never deploy.** The cloud engineer writes and validates infrastructure. `apply`, `deploy`, `up` and
+  `destroy` are refused in code, also inside `python -c`, because a sentence in a prompt is not a safeguard.
+- **Try every profile for real.** A minimal app per stack, installed and tested by the normal quality check,
+  found a broken Django setup that no offline test could see.
+
+**Check:** `.venv\Scripts\python -m pytest checks/test_step23.py -q`
+
+**Check yourself:** why is `accessibility_reviewer` chosen by code, but `ui_ux_designer` by the Tech Lead?
+
+**Gotchas:**
+
+- **Deep learning packages are large.** PyTorch and TensorFlow are hundreds of megabytes per project
+  environment. Installs therefore have their own, longer time limit.
+- **Being written in Python is not enough.** Spark needs Java and AWS SAM needs its own program, so these
+  profiles are marked `needs_docker`.
 
 ### Step 24: Evaluation
-_Written when the step is built._
+
+**Goal:** find out how good the team is, with numbers instead of impressions.
+
+#### Concepts
+
+- **Fixed requests.** The target apps and their exact wording are in `checks/target_apps.yaml`. If the wording
+  changes between two runs, the results can't be compared.
+- **"Pass" is strict.** Every task green, no blocking findings, a clean install, a smoke check and a README.
+- **Stopping is part of the plan.** One app can need more requests than a free tier allows in a day. The
+  evaluation saves the run, stops, and continues the same run the next time.
+
+```powershell
+.venv\Scripts\python -X utf8 -m checks.evaluate --list         # the apps and their state
+.venv\Scripts\python -X utf8 -m checks.evaluate salon sales    # build two of them
+.venv\Scripts\python -X utf8 -m checks.evaluate                # everything that isn't finished
+```
+
+#### Code: measure
+
+`checks/evaluate.py`:
+
+```python
+def measure(state: dict, events: list[dict]) -> dict:
+    """The numbers for one run, from its final state and its event log."""
+    board = state["task_board"]
+    times = [event["ts"] for event in events]
+    gaps = [later - earlier for earlier, later in pairwise(times)]
+    return {
+        "status": state["status"],
+        "reason": state["reason"],
+        "tasks_done": sum(task.get("status") == "done" for task in board),
+        "tasks": len(board),
+        "first_try": sum(task.get("status") == "done" and not task.get("fix_loops") for task in board),
+        "fix_loops": sum(int(task.get("fix_loops", 0)) for task in board),
+        "review_rounds": state["review_rounds"],
+        "activations": state["activations"],
+        "tokens": sum(event.get("tokens") or 0 for event in events),
+        "minutes": round(sum(gap for gap in gaps if gap < LONGEST_STEP) / 60, 1),
+    }
+```
+
+#### Design notes
+
+- **The results page is generated.** `docs/07-RESULTS_v2.md` is rebuilt from the measurements after every app, so
+  nobody can round a number up.
+- **Change one thing at a time.** Look at why an app failed, change one prompt or rule, run that app again.
+
+**Check:** `.venv\Scripts\python -m pytest checks/test_evaluate.py -q`
+
+**Gotchas:**
+
+- **A pass by the team's own tests is not proof.** The tests come from the same model family as the code. Open
+  a few of the generated projects yourself.
+- **One run is one sample.** The same request can pass today and fail tomorrow.
 
 ## FAQ
 
@@ -1894,6 +2644,24 @@ The checkpoint holds the latest state, overwritten step by step and shaped for t
 log holds the whole history in a small public format, so a viewer can replay a run second by second
 without importing any engine code.
 
+**How many requests does one run need?**
+A three-task API needs roughly 60 to 100 model requests, more if the fix loop is busy. Look up your provider's
+limits per day *and* per minute. A single request can also be too large: at 8,000 tokens per minute, one request
+of 8,500 tokens is refused however long you wait.
+
+**Why does the run stop instead of trying harder?**
+Every loop has a limit: fix loops per task, review rounds, packaging attempts, answers to blocked agents,
+activations in total. An agent that failed four times with the same information will usually fail a fifth time.
+A partial result with a clear reason costs less and tells you more.
+
+**Can I trust a project that ends as "done"?**
+You can trust what was measured: the tests pass, the linter is clean, the reviewers found nothing serious, and
+it installs from scratch. The tests were written by a model too, so read them before you rely on the project.
+
+**Is generated code isolated from my computer?**
+No. It runs in its own virtual environment with your secrets removed from the environment variables, but with your
+user's rights. Real isolation needs containers.
+
 ## Glossary
 
 - **Registry:** the validated list of agent specs loaded from `agents.yaml`.
@@ -1913,3 +2681,14 @@ without importing any engine code.
 - **Thread id:** the key a checkpointer stores a run under; in DevTeam it's the run id.
 - **Event:** one line of a run's events.jsonl (activate, handoff, tool_call, artifact_written, tests, blocked, result, approval, finish).
 - **Output contract:** the rule that an agent's `writes` must exist before its "done" is accepted.
+- **Fix loop:** quality check, diagnosis, repair, quality check again; limited per task.
+- **Diagnosis:** the debugger's JSON: what is wrong, whether the code or the test is to blame, and a hint.
+- **Advisor:** an optional agent that adds domain rules before the design is made.
+- **Blocking finding:** a review finding severe enough that it must be fixed before release.
+- **Fix task:** a task made from findings; it goes to the owner of the file and must pass the whole suite.
+- **Branch:** one task's path through the graph, started with `Send` and working on its own copy of the state.
+- **Claim:** a file reserved for one unfinished task, so parallel builders can't overwrite each other.
+- **Reserved budget:** the activations set aside for a task when it starts.
+- **Smoke check:** one command that shows the application loads and answers.
+- **Clean install:** installing and testing the project in a brand-new environment.
+- **Stack profile:** an entry in `stacks.yaml`: commands, base packages, required files and conventions.
