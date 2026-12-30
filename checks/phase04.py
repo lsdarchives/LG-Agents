@@ -80,6 +80,8 @@ def main() -> int:
             problems.append(f"task {task['id']} used more than {MAX_FIX_LOOPS} fix loops")
 
     # Each green qa_runner result was preceded by test_engineer, then backend_dev, for that task.
+    # Fix tasks (from the whole-project check or a review) skip the test_engineer: the suite exists already.
+    fixes = {task["id"] for task in board if task.get("kind") == "fix"}
     boundaries = passed_boundaries(events)
     if len(boundaries) != len([t for t in board if t.get("status") == "done"]):
         problems.append(f"{len(boundaries)} green QA runs for {len(board)} tasks")
@@ -87,7 +89,10 @@ def main() -> int:
     for number, boundary in enumerate(boundaries, start=1):
         tester = first_activation(events, "test_engineer", previous, boundary)
         builder = first_activation(events, "backend_dev", previous, boundary)
-        if tester is None or builder is None:
+        if events[boundary]["task"] in fixes:
+            if builder is None:
+                problems.append(f"green run {number} is a fix that no builder worked on")
+        elif tester is None or builder is None:
             problems.append(f"green run {number} had no test_engineer and backend_dev before it")
         elif tester > builder:
             problems.append(f"green run {number}: backend_dev ran before test_engineer")
@@ -104,7 +109,8 @@ def main() -> int:
     root = WORKSPACE_ROOT / run_id
     for task in board:
         test_file = task.get("test_file")
-        if not test_file or not (root / test_file).is_file():
+        found = test_file and ((root / test_file).is_dir() if task["id"] in fixes else (root / test_file).is_file())
+        if not found:
             problems.append(f"task {task['id']} has no test file on disk ({test_file!r})")
     sources = [
         path
