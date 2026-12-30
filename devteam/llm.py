@@ -57,6 +57,10 @@ def get_llm(tier: Tier):
     )
 
 
+class DailyQuotaUsedUp(RuntimeError):
+    """The provider's requests or tokens for today are gone; the run can continue once they are back."""
+
+
 class PromptTooLarge(RuntimeError):
     """The provider refused the request for its size; the same request can never succeed."""
 
@@ -186,7 +190,7 @@ def _invoke_with_retries(
             if not _should_retry(exc):
                 raise
             if _is_daily_quota(exc):
-                raise RuntimeError(
+                raise DailyQuotaUsedUp(
                     f"Daily quota for {model_name(tier)} is used up; switch PROVIDER or "
                     "MODEL_TIERS in devteam/config.py, or wait for the reset."
                 ) from exc

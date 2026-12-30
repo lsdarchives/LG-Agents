@@ -133,7 +133,6 @@ def _text(output: str | bytes | None) -> str:
 def run_in_project(command: list[str], cwd: Path, timeout: int = COMMAND_TIMEOUT) -> tuple[int | None, str]:
     env = {
         **_clean_environment(),
-        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         "PYTHONUTF8": "1",
         "PYTHONPATH": str(cwd) + os.pathsep + os.environ.get("PYTHONPATH", ""),
     }

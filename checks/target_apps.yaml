@@ -1,0 +1,68 @@
+# The target apps of step 24 (CLAUDE_v2.md). checks/evaluate.py gives `request` to the team, word for word.
+# needs_docker: the app needs a stack that only runs in Docker (steps 21 and 22); it is skipped until then.
+
+- id: shop
+  title: E-commerce
+  request: >
+    A small online shop API: a product catalogue with stock, a cart, and a checkout that charges a mock
+    payment provider. Checkout must refuse items that are out of stock and must reduce the stock.
+- id: saas
+  title: Multi-tenant SaaS
+  request: >
+    A notes API for several companies (tenants). Each user belongs to one tenant and is an admin or a
+    member; only admins may delete notes. Tenants never see each other's notes. The free plan allows 3
+    notes per tenant, the pro plan is unlimited.
+- id: salon
+  title: Bookings
+  request: >
+    A booking API for a hair salon: services with a duration, staff with working hours, free slots for a
+    service on a day, and creating and cancelling bookings. A staff member can never be double-booked.
+- id: sales
+  title: Data analysis
+  request: >
+    A Python pipeline that reads a messy sales CSV (include a sample file with duplicates, missing values
+    and mixed date formats), cleans it, calculates 5 useful metrics, saves 3 charts as PNG files and
+    writes a summary JSON.
+- id: invoices
+  title: Document processing
+  request: >
+    A Python tool that classifies plain-text documents as invoice or receipt, extracts vendor, date, line
+    items and total, checks that the line items add up to the total, and puts documents with low
+    confidence into a review queue. Include sample documents.
+- id: churn
+  title: Machine learning
+  request: >
+    A customer churn model on synthetic data: compare a simple baseline with a trained scikit-learn model,
+    save the better one with its metrics, and serve it with a FastAPI /predict endpoint that validates input.
+- id: docs-qa
+  title: LLM / RAG
+  request: >
+    Question answering over a folder of Markdown files: split and index the files, find the relevant
+    passages, and answer with their sources, or say "not found" when nothing supports an answer. Use a
+    fake LLM behind an interface in the tests, and include a small script that scores a golden question set.
+- id: mobile
+  title: Mobile app
+  needs_docker: true
+  request: An Expo app with a list, a detail screen and a form, using a FastAPI backend.
+- id: cnn
+  title: Deep learning
+  request: >
+    A small PyTorch CNN that classifies synthetic 16x16 images of circles, squares and triangles. It must
+    beat a majority-class baseline, train on a CPU in under a minute, and save a checkpoint and a report.
+- id: rl
+  title: Reinforcement learning
+  request: >
+    A custom Gymnasium environment (a 5x5 grid with a goal and two traps) and a PPO agent that beats a
+    random policy, trained on a CPU in under a minute, with a saved model and an evaluation report.
+- id: cloud
+  title: Cloud infrastructure
+  needs_docker: true
+  request: Terraform for a web app (network, container service, Postgres, bucket), validated and tested.
+- id: fullstack
+  title: Full-stack JavaScript
+  needs_docker: true
+  request: A MERN task manager with Docker Compose services and GitHub Actions CI.
+- id: mixed
+  title: FastAPI + React
+  needs_docker: true
+  request: A recipe app with a FastAPI backend and a React frontend that share an API contract.

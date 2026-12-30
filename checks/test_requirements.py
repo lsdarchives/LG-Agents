@@ -1,5 +1,6 @@
 """Offline check: the project's dependency file exists before QA installs from it."""
 
+import sys
 import threading
 
 import pytest
@@ -7,7 +8,7 @@ import pytest
 from devteam import qa, team_graph
 from devteam.artifacts import stack_profile
 from devteam.builder import AgentResult
-from devteam.qa import ensure_requirements
+from devteam.qa import ensure_requirements, run_in_project
 from devteam.team_state import initial_team_state
 from devteam.toolbox import Workspace
 
@@ -59,3 +60,10 @@ def test_run_resumed_at_the_builder_gets_the_file(tmp_path, monkeypatch):
     command = team_graph.task_agent_node("backend_dev")(state)
     assert command.goto.node == "qa_runner"
     assert seen == [True]
+
+
+def test_project_may_use_its_own_pytest_plugins(tmp_path, monkeypatch):
+    """Django projects need pytest-django. The project's venv holds nothing it didn't ask for."""
+    monkeypatch.delenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", raising=False)
+    show = "import os; print(os.environ.get('PYTEST_DISABLE_PLUGIN_AUTOLOAD'))"
+    assert run_in_project([sys.executable, "-c", show], tmp_path) == (0, "None")
