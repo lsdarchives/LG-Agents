@@ -10,11 +10,18 @@ from devteam.builder import AgentResult
 from devteam.events import read_events
 from devteam.team_state import initial_team_state
 
-PLANNING_FILES = {"product_manager": "prd", "architect": "design", "project_manager": "tasks.json"}
+PLANNING_FILES = {
+    "product_manager": "prd",
+    "architect": "design",
+    "project_manager": "tasks.json",
+    "api_designer": "api_contract",
+    "ui_ux_designer": "ui_spec",
+}
 
 APPROVALS = {
     "code_reviewer": {"verdict": "approve", "issues": []},
     "security_reviewer": {"verdict": "pass", "findings": []},
+    "accessibility_reviewer": {"verdict": "pass", "findings": []},
 }
 
 

@@ -19,6 +19,10 @@ from devteam.toolbox.workspace import ARTIFACT_ALIASES
 # A `reads`/`writes` name whose artifact file is named differently.
 ALIASES = ARTIFACT_ALIASES
 
+# Written only if the project needs them. Agents must not stop and ask for one that isn't there.
+OPTIONAL = {"api_contract", "ui_spec", "domain_notes"}
+NOT_NEEDED = "(none: this project does not need one, use the design)"
+
 BOOKKEEPING = {"budget_left", "blocked", "diagnosis", "failure", "fixing_test", "test_fix_used"}
 
 
@@ -32,14 +36,18 @@ def artifact_index(ws: Workspace) -> str:
     return "\n".join(lines) or "(no artifacts yet)"
 
 
+def available_stacks(docker: bool) -> list[dict]:
+    """The profiles that can run here. Without Docker: Python ones that need nothing beyond pip."""
+    stacks = yaml.safe_load(STACKS_FILE.read_text(encoding="utf-8"))["stacks"]
+    return [s for s in stacks if docker or (s.get("language") == "python" and not s.get("needs_docker"))]
+
+
 @cache
 def stack_catalog() -> str:
-    """Stack profiles the architect may pick from: name, language, kind and use_when.
-
-    Non-Python stacks run in Docker; without Docker only Python profiles are offered."""
+    """Stack profiles the architect may pick from: name, language, kind and use_when."""
     data = yaml.safe_load(STACKS_FILE.read_text(encoding="utf-8"))
     docker = shutil.which("docker") is not None
-    stacks = [s for s in data["stacks"] if docker or s.get("language") == "python"]
+    stacks = available_stacks(docker)
     lines = [
         f"- {s['name']} ({s.get('language')}, {s.get('kind')}): {s.get('use_when', '')}. "
         f"Must have: {', '.join(s.get('scaffold', []))}"
@@ -112,10 +120,13 @@ def load_inputs(reads: list[str], state: TeamState, ws: Workspace, extra: dict[s
         "last_agent_result": json.dumps(state["last_result"]) if state["last_result"] else None,
         "budget": f"activations used: {state['activations']} of {MAX_ACTIVATIONS}",
         "stack_catalog": stack_catalog() if "stack_catalog" in reads else None,
+        "stacks_used": json.dumps(sorted({t["stack"] for t in state["task_board"] if t.get("stack")})) if state["task_board"] else None,
     }
     inputs: dict[str, str] = {}
     for name in reads:
         value = (extra or {}).get(name) or computed.get(name) or _read(ws, name)
+        if not value and name in OPTIONAL and state["task_board"]:  # planning is over: it won't come any more
+            value = NOT_NEEDED
         if value:
             inputs[name] = value
     return inputs

@@ -11,6 +11,7 @@
 #   language, kind      for the architect's choice
 #   use_when            one line the architect reads when choosing
 #   docker_image        image the sandbox runs commands in
+#   needs_docker        a Python stack that also needs programs pip can't install (Java, the SAM CLI)
 #   scaffold            files every project of this stack must have
 #   dependencies        packages the first requirements.txt starts with (enough to import the app and
 #                       run its tests; pytest and ruff are always installed)
@@ -57,6 +58,7 @@ stacks:
     use_when: "data pipelines, analysis, charts, classic ML models, LLM/RAG features"
     docker_image: python:3.13-slim
     scaffold: [requirements.txt, src/, tests/, data/]
+    dependencies: [pandas]
     install: pip install -r requirements.txt
     test: pytest -q --tb=short
     lint: ruff check .
@@ -75,6 +77,7 @@ stacks:
     use_when: "quick internal dashboards and data UIs on top of Python logic"
     docker_image: python:3.13-slim
     scaffold: [requirements.txt, app.py, tests/]
+    dependencies: [streamlit, pandas]
     install: pip install -r requirements.txt
     test: pytest -q --tb=short
     lint: ruff check .
@@ -186,6 +189,11 @@ stacks:
     use_when: "content-heavy or admin-heavy web apps needing auth, ORM and an admin panel out of the box"
     docker_image: python:3.13-slim
     scaffold: [requirements.txt, manage.py, config/settings.py, apps/, tests/]
+    dependencies: [django, pytest-django]
+    starter_files:
+      pytest.ini: |
+        [pytest]
+        DJANGO_SETTINGS_MODULE = config.settings
     install: pip install -r requirements.txt
     test: pytest -q --tb=short
     lint: ruff check .
@@ -204,6 +212,7 @@ stacks:
     use_when: "very small web services or server-rendered pages with minimal structure"
     docker_image: python:3.13-slim
     scaffold: [requirements.txt, app/__init__.py, tests/]
+    dependencies: [flask]
     install: pip install -r requirements.txt
     test: pytest -q --tb=short
     lint: ruff check .
@@ -231,6 +240,7 @@ stacks:
     smoke: python -m <pkg> --help
     test_framework: pytest + typer.testing.CliRunner
     conventions: |
+      The first task creates pyproject.toml: setuptools build, packages found under src/, typer as a dependency.
       Typer for commands; clear --help text; exit codes (0 ok, non-zero on error); errors to stderr;
       logic in importable functions separate from the CLI layer.
 
@@ -464,6 +474,7 @@ stacks:
     use_when: "GraphQL APIs in Python"
     docker_image: python:3.13-slim
     scaffold: [requirements.txt, app/schema.py, app/main.py, tests/]
+    dependencies: [strawberry-graphql, fastapi, uvicorn, httpx]
     install: pip install -r requirements.txt
     test: pytest -q --tb=short
     lint: ruff check .
@@ -611,6 +622,7 @@ stacks:
     use_when: "ETL/ELT pipelines with Polars/DuckDB and orchestration (Prefect or Airflow-style DAGs)"
     docker_image: python:3.13-slim
     scaffold: [requirements.txt, pipelines/, src/, tests/, data/raw/]
+    dependencies: [polars, duckdb]
     install: pip install -r requirements.txt
     test: pytest -q --tb=short
     lint: ruff check .
@@ -646,6 +658,7 @@ stacks:
     kind: data
     use_when: "big-data style transformations with Spark (run in local mode)"
     docker_image: custom (python:3.13-slim + openjdk-21-jre-headless, built once by devops)
+    needs_docker: true
     scaffold: [requirements.txt, jobs/, tests/]
     install: pip install -r requirements.txt
     test: pytest -q --tb=short
@@ -667,6 +680,7 @@ stacks:
     use_when: "LLM apps: agents (LangGraph/LangChain), RAG with a vector DB, tool calling"
     docker_image: python:3.13-slim
     scaffold: [requirements.txt, src/, prompts/, evals/, tests/]
+    dependencies: [pydantic]
     install: pip install -r requirements.txt
     test: pytest -q --tb=short
     lint: ruff check .
@@ -685,6 +699,7 @@ stacks:
     use_when: "deep learning with PyTorch / Lightning: CNNs, RNNs, transformers, fine-tuning small models"
     docker_image: python:3.13-slim
     scaffold: [requirements.txt, src/model.py, src/data.py, src/train.py, src/evaluate.py, configs/, tests/]
+    dependencies: [torch, numpy, pyyaml]
     install: pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
     test: pytest -q --tb=short
     lint: ruff check .
@@ -704,6 +719,7 @@ stacks:
     use_when: "deep learning where TensorFlow/Keras is requested"
     docker_image: python:3.12-slim
     scaffold: [requirements.txt, src/model.py, src/train.py, tests/]
+    dependencies: [tensorflow]
     install: pip install -r requirements.txt
     test: pytest -q --tb=short
     lint: ruff check .
@@ -721,6 +737,7 @@ stacks:
     use_when: "reinforcement learning: custom Gymnasium environments and agents (PPO, DQN, SAC)"
     docker_image: python:3.13-slim
     scaffold: [requirements.txt, envs/, agents/, train.py, evaluate.py, tests/]
+    dependencies: [gymnasium, stable-baselines3]
     install: pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
     test: pytest -q --tb=short
     lint: ruff check .
@@ -779,6 +796,7 @@ stacks:
     use_when: "infrastructure as code in Python with Pulumi"
     docker_image: python:3.13-slim
     scaffold: [Pulumi.yaml, __main__.py, requirements.txt, tests/]
+    dependencies: [pulumi]
     install: pip install -r requirements.txt
     test: pytest -q --tb=short
     lint: ruff check .
@@ -832,6 +850,7 @@ stacks:
     kind: infra
     use_when: "serverless APIs and functions on AWS Lambda"
     docker_image: public.ecr.aws/sam/build-python3.13
+    needs_docker: true
     scaffold: [template.yaml, src/handlers/, tests/]
     install: pip install -r requirements.txt
     test: pytest -q --tb=short

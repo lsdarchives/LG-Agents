@@ -15,6 +15,8 @@ PROFILE_COMMANDS = ("test", "lint", "format", "build", "smoke")  # not `run`: a 
 SHELL_SYNTAX = re.compile(r"[;&|<>`\n]|\$\(")
 # Words that change a real environment. Infrastructure is written and validated, never applied.
 FORBIDDEN_WORDS = {"apply", "deploy", "destroy", "publish", "push", "login", "up"}
+# `python -c` source that starts other programs would get around the allow-list.
+STARTS_PROGRAMS = re.compile(r"\b(subprocess|os\.(system|popen|exec\w*|spawn\w*|startfile)|pty)\b|__import__")
 
 
 def allowed_programs(profile: dict | None) -> set[str]:
@@ -37,6 +39,8 @@ def parse_command(cmd: str, profile: dict | None) -> list[str]:
     inline = words.index("-c") + 1 if words[0] == "python" and "-c" in words else None
     for position, word in enumerate(words[1:], start=1):
         if position == inline:  # Python source, not a path or shell syntax
+            if STARTS_PROGRAMS.search(word):
+                raise ToolError("inline Python may not start other programs; use run_command for allowed ones")
             continue
         if SHELL_SYNTAX.search(word):
             raise ToolError("pipes, redirects and chained commands are not supported; run one command")

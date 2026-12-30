@@ -13,6 +13,7 @@ from devteam.claims import held_by_others
 from devteam.toolbox import Workspace
 
 COMMAND_TIMEOUT = 120
+INSTALL_TIMEOUT = 900  # PyTorch and TensorFlow are hundreds of megabytes
 MAX_REPORT_CHARS = 5000
 SECRET_NAME = re.compile(r"(API_?KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)", re.IGNORECASE)
 _ENVIRONMENTS: dict[str, "_ProjectEnvironment"] = {}
@@ -93,7 +94,7 @@ class _ProjectEnvironment:
             command.extend(["-r", manifests[0]])
         elif manifests:
             command.extend(["-e", str(self.workspace)])
-        code, output = run_in_project(command, self.workspace, timeout=COMMAND_TIMEOUT)
+        code, output = run_in_project(command, self.workspace, timeout=INSTALL_TIMEOUT)
         if code == 0:
             self.fingerprint = fingerprint
         return code == 0, output

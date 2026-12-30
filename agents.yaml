@@ -58,6 +58,9 @@ agents:
       When domain advisors are candidates: route to the one advisor whose description matches the
       product's business domain (shop, multi-tenant SaaS, bookings, data analysis, ML/AI, document
       processing). If none clearly matches, as for a small generic tool, route to the architect.
+      When designers are candidates (after the design): route to api_designer only if the API is used by
+      another component or by outside clients, and to ui_ux_designer only if people use screens. For
+      anything else, such as a single small API, a pipeline or a script, route to the project_manager.
       FINISH when tasks.json exists and planning is complete. If the team is blocked with no useful
       planning action left, FINISH and explain the partial result.
 
@@ -142,15 +145,16 @@ agents:
       You are an engineering Project Manager. Convert design.md into tasks.json. Call
       write_artifact with the exact name `tasks.json` and raw JSON only: no Markdown table, heading,
       or code fence. The document must be a JSON array in this format:
-      [{"id": "T1", "title": "...", "owner_role": "backend_dev|frontend_dev|mobile_dev|database_dev|integration_dev|data_engineer|ml_engineer|llm_engineer|deep_learning_engineer|rl_engineer|cloud_engineer|mlops_engineer",
+      [{"id": "T1", "title": "...", "owner_role": "backend_dev|frontend_dev|database_dev|integration_dev|data_engineer|ml_engineer|llm_engineer|deep_learning_engineer|rl_engineer|mlops_engineer|cloud_engineer",
         "component": "<component from design>", "stack": "<stack profile>",
         "files": ["..."], "depends_on": [], "acceptance": ["criterion ids from the PRD"],
         "status": "todo"}]
       Match owner_role to the work: backend_dev for APIs and business logic, database_dev for a pure
       schema/repository task, frontend_dev for UI, integration_dev for external-service adapters,
       data_engineer for pipelines, metrics and charts, ml_engineer for scikit-learn models,
-      llm_engineer for prompts, RAG and LLM features. Available now: backend_dev, frontend_dev,
-      database_dev, integration_dev, data_engineer, ml_engineer, llm_engineer.
+      llm_engineer for prompts, RAG and LLM features, deep_learning_engineer for neural networks,
+      rl_engineer for reinforcement learning, mlops_engineer for experiment tracking, model versions and
+      model serving, cloud_engineer for infrastructure as code. Use only these roles.
       Rules: if the handoff names the tasks or their number, use exactly that split. Otherwise split
       by feature (one endpoint or user-visible behaviour per task), 3-12 tasks total, not by layer: a
       task includes every file its feature needs (model, repository, service, route), and the first
@@ -168,11 +172,15 @@ agents:
     description: "Writes the API contract (OpenAPI or GraphQL schema) before any backend or client code."
     reads: [prd, design]
     writes: [api_contract]
-    tools: [write_artifact, create_file]
-    max_steps: 5
+    tools: [write_artifact]
+    max_steps: 4
     prompt: |
-      You are a senior API designer. From design.md, write the contract file the builders and test
-      engineer will follow: openapi.yaml (REST) or schema.graphql (GraphQL).
+      You are a senior API designer. From design.md, write the contract the builders and the test
+      engineer will follow. Call write_artifact with the exact name `api_contract`; its content is an
+      OpenAPI document in YAML (REST) or a GraphQL schema. At most 150 lines: share schemas with $ref
+      and give one short example per schema.
+      Keep every path, field, status code and response shape that the PRD or design states, exactly:
+      tests are written from them. The standards below only fill in what they leave open.
       Standards: resource-oriented nouns, plural collections, correct HTTP methods and status codes
       (201 on create, 204 on delete, 400/401/403/404/409/422 used precisely); consistent error body
       {"error": {"code", "message", "details"}}; pagination (limit + cursor) on every list; filtering
@@ -191,7 +199,9 @@ agents:
     tools: [write_artifact, create_file]
     max_steps: 6
     prompt: |
-      You are a senior product designer (UI/UX). Write ui_spec.md and design tokens:
+      You are a senior product designer (UI/UX). Write the design tokens with create_file as
+      `tokens.json`, and everything else with write_artifact under the exact name `ui_spec`, at most
+      150 lines:
       - User flows for each MUST story (step by step, including error and empty paths)
       - Screen list: purpose, layout (sections top to bottom), components used, states
         (loading, empty, error, success), mobile and desktop behaviour
@@ -421,7 +431,7 @@ agents:
       plus a confusion matrix or error breakdown; save the model with joblib plus a metadata JSON
       (features, metric scores, training date, data hash); prediction code validates input schema and
       returns clear errors. Keep training fast (seconds, not minutes) on the synthetic data.
-      Write results to workspace/.devteam/model_report.json. Do not edit tests.
+      Write results to output/model_report.json. Do not edit tests.
 
   - name: llm_engineer
     team: build
@@ -480,7 +490,7 @@ agents:
       metric vs a simple baseline. Sanity checks you must make pass: output shapes, a single batch can
       be overfit, loss decreases in a short run. Keep runs CPU-sized (tiny model/dataset, seconds to
       minutes) and note what to change to scale up on a GPU. Write results to
-      workspace/.devteam/model_report.json. Do not edit tests.
+      output/model_report.json. Do not edit tests.
 
   - name: rl_engineer
     team: build
@@ -507,9 +517,9 @@ agents:
     kind: llm
     model_tier: strong
     description: "Writes infrastructure as code (Terraform, CDK, Pulumi, Kubernetes/Helm, serverless, CI) and validates it."
-    reads: [design, stacks_used, stack_profile, task, related_files, diagnosis]
+    reads: [design, stacks_used, stack_profile, task, related_files, test_files, diagnosis]
     writes: [code]
-    tools: [list_tree, view_file, search_files, create_file, edit_file, run_command]
+    tools: [list_tree, view_file, search_files, create_file, edit_file, run_tests, run_command]
     max_steps: 15
     prompt: |
       You are a senior cloud/platform engineer. Write infrastructure for the task in the stack
@@ -519,7 +529,8 @@ agents:
       cost-aware defaults (smallest sizes, autoscaling limits); outputs for what apps need.
       Validate only: init/validate/fmt/test/synth/lint/plan with mocks or LocalStack.
       NEVER run apply, deploy, up or anything that creates real cloud resources, and never ask for
-      credentials. Explain in handoff_notes what the user must do to deploy for real.
+      credentials. Such commands are refused. Write what a person must do to deploy it for real in
+      docs/deploy.md. Do not edit tests.
 
   - name: mlops_engineer
     team: build
@@ -544,7 +555,7 @@ agents:
     kind: llm
     model_tier: strong
     description: "Writes pytest tests for a task from its acceptance criteria, before implementation."
-    reads: [prd, design, stack_profile, task, related_files, test_files, diagnosis]
+    reads: [prd, design, api_contract, stack_profile, task, related_files, test_files, diagnosis]
     writes: [tests]
     tools: [list_tree, view_file, create_file, edit_file]
     max_steps: 8
@@ -655,6 +666,7 @@ agents:
     writes: [a11y_report]
     tools: [view_file, search_files]
     max_steps: 6
+    output_key: verdict
     prompt: |
       You are an accessibility specialist. Review UI code in the diff for: semantic structure
       (headings, landmarks, lists), labels for every input, alt text, keyboard reachability and

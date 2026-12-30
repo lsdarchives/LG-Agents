@@ -7,7 +7,7 @@ violation back as a tool error, so it can correct the plan before anyone builds 
 
 from collections import defaultdict
 
-from devteam.artifacts import stack_profile
+from devteam.artifacts import available_stacks, stack_profile
 
 ADVISORS = [
     "ecommerce_advisor",
@@ -17,6 +17,8 @@ ADVISORS = [
     "ml_ai_advisor",
     "idp_advisor",
 ]
+# Optional planning roles -> the document each writes. The Tech Lead decides if a project needs them.
+DESIGNERS = {"api_designer": "api_contract", "ui_ux_designer": "ui_spec"}
 BUILDERS = [
     "backend_dev",
     "frontend_dev",
@@ -25,6 +27,10 @@ BUILDERS = [
     "data_engineer",
     "ml_engineer",
     "llm_engineer",
+    "deep_learning_engineer",
+    "rl_engineer",
+    "mlops_engineer",
+    "cloud_engineer",
 ]
 DEFAULT_BUILDER = "backend_dev"
 
@@ -94,10 +100,9 @@ def check_plan(value: object) -> list[dict]:
     owners: dict[str, list[str]] = defaultdict(list)
     for task in tasks:
         profile = stack_profile(task.get("stack"))
-        if not profile or profile.get("language") != "python":
-            raise ValueError(
-                f"task {task['id']} has stack {task.get('stack')!r}; use a Python stack profile from the design"
-            )
+        usable = [stack["name"] for stack in available_stacks(docker=False)]
+        if not profile or profile["name"] not in usable:
+            raise ValueError(f"task {task['id']} has stack {task.get('stack')!r}; use a Python stack profile: {usable}")
         for criterion in task.get("acceptance", []):
             owners[str(criterion)].append(task["id"])
     shared = {criterion: ids for criterion, ids in owners.items() if len(ids) > 1}

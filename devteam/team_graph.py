@@ -13,6 +13,7 @@ import json
 import sqlite3
 import sys
 import uuid
+from collections.abc import Collection
 from datetime import datetime
 
 from langchain_core.messages import AIMessage
@@ -61,21 +62,25 @@ from devteam.review import (
     describe_findings,
     fix_task,
     fix_tasks,
+    has_ui,
     load_reviewed,
     project_files,
     render_diff,
     save_reviewed,
 )
-from devteam.tasks import ADVISORS, BUILDERS, owner_of, validate_task_board
+from devteam.tasks import ADVISORS, BUILDERS, DESIGNERS, owner_of, validate_task_board
 from devteam.team_state import TeamState, initial_team_state, merge_tasks
 from devteam.toolbox import Workspace
 
 PLANNING_AGENTS = ["product_manager", "architect", "project_manager"]
 
 
-def next_planning_targets(artifacts: dict[str, str], last_result: dict | None = None) -> dict[str, list[str]]:
-    """Return the roles that may work next: the owner of the next missing planning artifact, plus,
-    between the PRD and the design, the domain advisors (at most one is consulted)."""
+def next_planning_targets(
+    artifacts: dict[str, str], last_result: dict | None = None, consulted: Collection[str] = ()
+) -> dict[str, list[str]]:
+    """Return the roles that may work next: the owner of the next missing planning artifact, plus the
+    optional roles for this moment: between the PRD and the design the domain advisors (at most one is
+    consulted), and between the design and the plan the designers (each at most once)."""
     artifact_to_agent = {
         "prd": "product_manager",
         "design": "architect",
@@ -90,6 +95,8 @@ def next_planning_targets(artifacts: dict[str, str], last_result: dict | None = 
     advised = "domain_notes" in artifacts or (last_result or {}).get("agent") in ADVISORS
     if target == "architect" and not advised:
         targets += ADVISORS
+    if target == "project_manager":
+        targets += [name for name, document in DESIGNERS.items() if document not in artifacts and name not in consulted]
     registry = load_registry()
     return {name: [read for read in registry.get(name).reads if read != "handoff"] for name in targets}
 
@@ -196,7 +203,8 @@ def agent_node(name: str):
                         **({"status": "partial", "reason": reason} if status == "partial" else {}),
                     },
                 )
-            targets = next_planning_targets(ws.artifacts(), state.get("last_result"))
+            consulted = {message.name for message in state["messages"]}
+            targets = next_planning_targets(ws.artifacts(), state.get("last_result"), consulted)
             current_agent = build_agent(spec, registry.shared_rules, handoff_targets=targets)
             extra = {"candidates": describe_candidates(targets)}
         elif state.get("handoff"):
@@ -630,8 +638,15 @@ def full_checks(state: TeamState) -> Command:
     return Command(goto="select_task", update={**update, "task_board": [repair]})
 
 
-def reviewer_node(name: str, next_node: str):
-    """Build the node for a reviewer. Its verdict is stored; review_gate decides what happens."""
+def after_security_review(ws: Workspace, state: TeamState) -> str:
+    """Only a project with a user interface needs the accessibility review."""
+    ui = has_ui(project_files(ws), stacks_used(state["task_board"]))
+    return "accessibility_reviewer" if ui else "review_gate"
+
+
+def reviewer_node(name: str, route):
+    """Build the node for a reviewer. Its verdict is stored; review_gate decides what happens.
+    `route(ws, state)` names the next node."""
     registry = load_registry()
     spec = registry.get(name)
     artifact = REVIEWERS[name][0]
@@ -658,6 +673,7 @@ def reviewer_node(name: str, next_node: str):
             return _stop(state, name, f"{name} gave no verdict: {result.summary}", **update)
         ws.write_artifact(artifact, json.dumps(data, indent=2, ensure_ascii=False))
         log.emit("artifact_written", agent=name, name=artifact)
+        next_node = route(ws, state)
         _handoff(state, name, "tech_lead" if next_node == "review_gate" else next_node, f"Verdict: {data['verdict']}")
         return Command(goto=next_node, update={**update, "artifacts": ws.artifacts(), "reviews": {name: data}})
 
@@ -778,7 +794,7 @@ def finish(state: TeamState) -> dict:
 def build_pipeline(checkpointer=None):
     builder = StateGraph(TeamState)
     builder.add_node("tech_lead", agent_node("tech_lead"))
-    for name in [*PLANNING_AGENTS, *ADVISORS]:
+    for name in [*PLANNING_AGENTS, *ADVISORS, *DESIGNERS]:
         builder.add_node(name, agent_node(name))
         builder.add_edge(name, "tech_lead")
     builder.add_node("approval", approval_gate)
@@ -788,8 +804,11 @@ def build_pipeline(checkpointer=None):
     builder.add_node("answer_questions", answer_questions)
     builder.add_node("qa_runner", qa_runner_node)
     builder.add_node("full_checks", full_checks)
-    builder.add_node("code_reviewer", reviewer_node("code_reviewer", "security_reviewer"))
-    builder.add_node("security_reviewer", reviewer_node("security_reviewer", "review_gate"))
+    builder.add_node("code_reviewer", reviewer_node("code_reviewer", lambda ws, state: "security_reviewer"))
+    builder.add_node("security_reviewer", reviewer_node("security_reviewer", after_security_review))
+    builder.add_node(
+        "accessibility_reviewer", reviewer_node("accessibility_reviewer", lambda ws, state: "review_gate")
+    )
     builder.add_node("review_gate", review_gate)
     builder.add_node("devops", ops_node("devops"))
     builder.add_node("ops_checks", ops_checks)

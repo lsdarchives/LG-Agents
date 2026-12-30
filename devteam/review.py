@@ -18,7 +18,9 @@ from devteam.toolbox.workspace import SKIP_DIRS
 REVIEWERS = {
     "code_reviewer": ("review.json", "issues", {"blocker", "major"}),
     "security_reviewer": ("security_report.json", "findings", {"high", "medium"}),
+    "accessibility_reviewer": ("a11y_report.json", "findings", {"high", "medium"}),
 }
+UI_FILES = {".html", ".css", ".jsx", ".tsx", ".vue", ".svelte"}
 FULL_SUITE = "tests"  # test target of fix tasks: a fix must not break any other task
 
 
@@ -34,6 +36,13 @@ def project_files(ws: Workspace) -> dict[str, str]:
         except UnicodeDecodeError:  # images, databases, saved models
             continue
     return dict(sorted(files.items(), key=lambda item: (item[0].startswith("tests/"), item[0])))
+
+
+def has_ui(files: dict[str, str], profiles: list[dict]) -> bool:
+    """Does the project have a user interface to check? Static mockups from the design don't count."""
+    if any(profile.get("kind") in {"frontend", "mobile"} for profile in profiles):
+        return True
+    return any(Path(path).suffix in UI_FILES and not path.startswith("mockups/") for path in files)
 
 
 def render_diff(files: dict[str, str], reviewed: dict[str, str]) -> str:
